@@ -47,7 +47,7 @@ python main.py \
   --model "gpt-6.1-sol" \
   --api-base "https://token0001.com/v1" \
   --reasoning-effort low \
-  --benchmark-path /path/to/NAS-Bench-201-v1_1-096897.pth \
+  --benchmark-path /Users/gemaymini/Project/LLM-NAS/data/NAS-Bench-201-v1_1-096897.pth \
   --dataset cifar10 \
   --proxy zenscore \
   --num-particles 12 \

@@ -202,11 +202,11 @@ def format_comparison_diff(curr_arch: str, ref_arch: str, ref_name: str) -> str:
     """Format differences between a particle's current encoding and a reference (pbest/gbest)."""
     diffs = diff_architectures(curr_arch, ref_arch)
     if not diffs:
-        return f"当前编码与 {ref_name} 完全一致（6条边算子均相同，无差异）。"
-    lines = [f"共 {len(diffs)} 条边存在算子差异："]
+        return f"Identical to {ref_name} (all 6 edges use the exact same operators; no difference)."
+    lines = [f"{len(diffs)} edge(s) differ:"]
     for d in diffs:
         lines.append(
-            f"  - 边 ({d.edge_name}): 当前编码为 `{d.op_a}`，{ref_name} 为 `{d.op_b}`"
+            f"  - Edge ({d.edge_name}): current encoding uses `{d.op_a}`, {ref_name} uses `{d.op_b}`"
         )
     return "\n".join(lines)
 
@@ -215,8 +215,8 @@ def format_transition_diff(old_arch: str, new_arch: str) -> str:
     """Format directional edge transitions `old_op -> new_op` from old_arch to new_arch."""
     diffs = diff_architectures(old_arch, new_arch)
     if not diffs:
-        return "无算子变化"
-    return "；".join(f"边 ({d.edge_name}): {d.op_a} -> {d.op_b}" for d in diffs)
+        return "No operator changes"
+    return "; ".join(f"Edge ({d.edge_name}): {d.op_a} -> {d.op_b}" for d in diffs)
 
 
 def sample_random_arch(

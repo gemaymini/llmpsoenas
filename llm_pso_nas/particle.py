@@ -11,14 +11,14 @@ from .search_space.nasbench201 import format_transition_diff
 def format_optional_acc(acc: Optional[float]) -> str:
     """Format an optional true accuracy value clearly for prompts and logs."""
     if acc is None:
-        return "未查询"
+        return "Not queried"
     return f"{acc:.2f}%"
 
 
 def format_proxy_score(score: float, disconnected_threshold: float = -1e8) -> str:
     """Format a proxy score value cleanly (annotating disconnected cells if applicable)."""
     if score <= disconnected_threshold:
-        return f"{score:.4g}（输入到输出断路，无有效特征传播路径）"
+        return f"{score:.4g} (disconnected input-to-output graph; no active feature path)"
     return f"{score:.6f}"
 
 
@@ -78,8 +78,8 @@ def build_spliced_modification_log(
     full_reason = llm_reason.strip()
 
     base_log = (
-        f"[LLM改动算子明细] {llm_diff_text}\n"
-        f"[LLM完整改动原因] {full_reason}"
+        f"[LLM Operator Changes] {llm_diff_text}\n"
+        f"[LLM Full Modification Reason] {full_reason}"
     )
 
     if not was_dedup_mutated:
@@ -88,10 +88,12 @@ def build_spliced_modification_log(
     mutation_diff_text = format_transition_diff(llm_arch, final_arch)
     net_diff_text = format_transition_diff(prev_arch, final_arch)
     dedup_addon = (
-        f"\n[系统去重随机变异拼接记录] 由于 LLM 提议编码 `{llm_arch}` 与已查询过真实性能的"
-        f"历史个体重复，系统对其执行随机变异直至不重复，得到实际新编码 `{final_arch}`。"
-        f"随机变异引入的算子改动为：{mutation_diff_text}；"
-        f"综合后相对上一轮原编码 `{prev_arch}` 的实际总算子变化为：{net_diff_text}。"
+        f"\n[System Deduplication Random Mutation Note] Because the LLM-proposed encoding "
+        f"`{llm_arch}` duplicated an encoding whose true performance had already been queried, "
+        f"the system applied random mutation until unique, resulting in the actual new encoding "
+        f"`{final_arch}`. Operator changes introduced by random mutation: {mutation_diff_text}; "
+        f"net effective operator changes relative to the previous iteration's original encoding "
+        f"`{prev_arch}`: {net_diff_text}."
     )
     return base_log + dedup_addon
 

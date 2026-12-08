@@ -161,13 +161,14 @@ class ScriptedDuplicateLLM(BaseLLMClient):
         import re
 
         pattern = re.compile(
-            r"### 粒子 ID:\s*(\d+).*?pbest 编码:\s*`([^`]+)`",
+            r"### Particle ID:\s*(\d+).*?pbest Encoding:\s*`([^`]+)`",
             flags=re.DOTALL,
         )
         items = []
         long_explanation = (
-            "这是一段非常完整且绝不能被截断的详细架构改进理由："
-            "通过对比认知项pbest与社会项gbest，将主干跳跃边与3x3卷积特征提取分支对齐，提升梯度传播效率。"
+            "Complete and untruncated architectural modification rationale: "
+            "By comparing Cognitive pbest and Social gbest, aligned the direct skip-connection "
+            "shortcut with 3x3 convolutional extraction branches to improve gradient flow."
         )
         for m in pattern.finditer(user_prompt):
             pid = int(m.group(1))
@@ -227,25 +228,37 @@ class TestLLMPSOIntegration(unittest.TestCase):
             )
             result = opt.run()
 
-            # Check all 6 prompt sections exist in every prompt
+            # Check all 6 English prompt sections exist and zero Chinese characters leak into prompt
+            import re
+
             for p_text in scripted_llm.prompts_seen:
+                self.assertIsNone(
+                    re.search(r"[\u4e00-\u9fff]", p_text),
+                    msg="Found unexpected non-English CJK characters in generated prompt!",
+                )
                 for heading in (
-                    "## 1. 角色定义",
-                    "## 2. 搜索空间定义",
-                    "## 3. 链式思考流程",
-                    "## 4. 输出格式约束",
-                    "## 5. 一小批粒子【粒子编码、惯性、认知、社会】",
-                    "## 6. 任务",
+                    "## 1. Role Definition",
+                    "## 2. Search Space Definition (NAS-Bench-201)",
+                    "## 3. Chain-of-Thought Workflow",
+                    "## 4. Output Format Constraints",
+                    "## 5. Particle Mini-Batch [Particle Encoding, Inertia, Cognitive, Social]",
+                    "## 6. Task",
                 ):
                     self.assertIn(heading, p_text)
 
             # First round prompts must have empty inertia
-            self.assertIn("初代初始化粒子，尚无上一轮改动日志", scripted_llm.prompts_seen[0])
+            self.assertIn(
+                "initial generation particle; no modification log from a previous iteration",
+                scripted_llm.prompts_seen[0],
+            )
 
             # Second round prompts must contain spliced deduplication log AND untruncated LLM reason
             round2_prompt = scripted_llm.prompts_seen[2]
-            self.assertIn("这是一段非常完整且绝不能被截断的详细架构改进理由", round2_prompt)
-            self.assertIn("[系统去重随机变异拼接记录]", round2_prompt)
+            self.assertIn(
+                "Complete and untruncated architectural modification rationale",
+                round2_prompt,
+            )
+            self.assertIn("[System Deduplication Random Mutation Note]", round2_prompt)
 
             # Verify inertia encoding consistency on all particles
             for particle in result.final_particles:
@@ -339,7 +352,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertGreaterEqual(result.best_val_acc, 50.0)
             for p in result.final_particles:
                 assert p.inertia is not None
-                self.assertNotIn("系统容错回退", p.inertia.modification_reason)
+                self.assertNotIn("[System Fallback]", p.inertia.modification_reason)
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in current test interpreter")

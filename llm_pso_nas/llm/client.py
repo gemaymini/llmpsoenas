@@ -251,7 +251,7 @@ class MockLLMClient(BaseLLMClient):
     """
 
     _PARTICLE_HEADER_RE = re.compile(
-        r"### 粒子 ID:\s*(\d+)\s*.*?当前粒子编码\*\*:\s*`([^`]+)`.*?pbest 编码:\s*`([^`]+)`.*?gbest 编码:\s*`([^`]+)`",
+        r"### Particle ID:\s*(\d+)\s*.*?Current Encoding\*\*:\s*`([^`]+)`.*?pbest Encoding:\s*`([^`]+)`.*?gbest Encoding:\s*`([^`]+)`",
         flags=re.DOTALL,
     )
 
@@ -280,7 +280,8 @@ class MockLLMClient(BaseLLMClient):
                 old_op = new_ops[idx]
                 new_ops[idx] = pbest_ops[idx]
                 reasons.append(
-                    f"参考认知项 pbest，将边 ({EDGE_NAMES[idx]}) 从 `{old_op}` 回退为 `{pbest_ops[idx]}` 以恢复有效特征通路"
+                    f"Guided by Cognitive pbest comparison, reverted Edge ({EDGE_NAMES[idx]}) from "
+                    f"`{old_op}` back to `{pbest_ops[idx]}` to restore an effective feature pathway"
                 )
 
             # Social pull: learn 1 differing edge from gbest if any
@@ -290,7 +291,8 @@ class MockLLMClient(BaseLLMClient):
                 old_op = new_ops[idx]
                 new_ops[idx] = gbest_ops[idx]
                 reasons.append(
-                    f"参考社会项 gbest，将边 ({EDGE_NAMES[idx]}) 从 `{old_op}` 改进为 `{gbest_ops[idx]}` 以借鉴全局最优拓扑结构"
+                    f"Guided by Social gbest comparison, updated Edge ({EDGE_NAMES[idx]}) from "
+                    f"`{old_op}` to `{gbest_ops[idx]}` to adopt a proven global-best topological motif"
                 )
 
             # Exploratory mutation if already aligned with pbest & gbest
@@ -304,7 +306,8 @@ class MockLLMClient(BaseLLMClient):
                 old_op = new_ops[idx]
                 new_ops[idx] = chosen
                 reasons.append(
-                    f"当前粒子与最优拓扑高度重合，结合惯性探索方向，将边 ({EDGE_NAMES[idx]}) 从 `{old_op}` 升级为 `{chosen}` 增强表征能力"
+                    f"Current encoding already aligns with pbest and gbest; following Inertia exploration, "
+                    f"upgraded Edge ({EDGE_NAMES[idx]}) from `{old_op}` to `{chosen}` to increase expressivity"
                 )
 
             new_arch = ops_to_arch_str(new_ops)
@@ -313,8 +316,8 @@ class MockLLMClient(BaseLLMClient):
                 {
                     "particle_id": pid,
                     "new_encoding": new_arch,
-                    "changed_edges": [s.strip() for s in diff_summary.split("；")],
-                    "reason": f"算子变化：{diff_summary}。原因：" + "；".join(reasons) + "。",
+                    "changed_edges": [s.strip() for s in diff_summary.split(";")],
+                    "reason": f"Operator changes: {diff_summary}. Rationale: " + "; ".join(reasons) + ".",
                 }
             )
 

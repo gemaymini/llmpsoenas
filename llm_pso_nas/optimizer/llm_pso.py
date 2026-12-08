@@ -259,7 +259,7 @@ class LLMPSONASOptimizer:
             fallback_proposals[p.particle_id] = ParticleProposal(
                 particle_id=p.particle_id,
                 new_arch=cand_arch,
-                reason="【系统容错回退】本轮 LLM 输出格式解析异常，执行单边随机探索变异以维持种群搜索演进。",
+                reason="[System Fallback] LLM output format parsing failed in this iteration; applied a single-edge random exploratory mutation to sustain swarm evolution.",
             )
         return fallback_proposals
 
