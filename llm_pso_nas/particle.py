@@ -1,0 +1,114 @@
+"""Particle state, architecture snapshots, and inertia log structures for LLM-PSO."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, Optional
+
+from .search_space.nasbench201 import format_transition_diff
+
+
+def format_optional_acc(acc: Optional[float]) -> str:
+    """Format an optional true accuracy value clearly for prompts and logs."""
+    if acc is None:
+        return "未查询"
+    return f"{acc:.2f}%"
+
+
+def format_proxy_score(score: float, disconnected_threshold: float = -1e8) -> str:
+    """Format a proxy score value cleanly (annotating disconnected cells if applicable)."""
+    if score <= disconnected_threshold:
+        return f"{score:.4g}（输入到输出断路，无有效特征传播路径）"
+    return f"{score:.6f}"
+
+
+@dataclass
+class ArchSnapshot:
+    """Evaluated snapshot of an architecture encoding."""
+
+    arch_str: str
+    proxy_score: float
+    true_val_acc: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class InertiaRecord:
+    """Modification log from the previous iteration (maps PSO inertia into dynamic prompt).
+
+    Contains all 7 required fields without truncation:
+    1. prev_arch: 上一轮原编码
+    2. prev_proxy_score: 原编码的代理指标性能
+    3. prev_true_val_acc: 原编码的真实性能（如果有）
+    4. new_arch: 改动后的新编码（若经历去重随机变异，则为变异后的最终真实编码）
+    5. new_proxy_score: 新编码的代理指标性能
+    6. new_true_val_acc: 新编码的真实性能（如果有）
+    7. modification_reason: 上一轮LLM给出的完整改动原因（不截断）+（如有）去重随机变异拼接日志
+    """
+
+    prev_arch: str
+    prev_proxy_score: float
+    prev_true_val_acc: Optional[float]
+    new_arch: str
+    new_proxy_score: float
+    new_true_val_acc: Optional[float]
+    modification_reason: str
+    was_dedup_mutated: bool = False
+    llm_raw_arch: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def build_spliced_modification_log(
+    prev_arch: str,
+    llm_arch: str,
+    final_arch: str,
+    llm_reason: str,
+    was_dedup_mutated: bool,
+) -> str:
+    """Construct the complete untruncated inertia log, splicing random mutation diffs if triggered.
+
+    Ensures next iteration's inertia text accurately matches `final_arch` while preserving
+    100% of the LLM's original explanation without truncation.
+    """
+    llm_diff_text = format_transition_diff(prev_arch, llm_arch)
+    full_reason = llm_reason.strip()
+
+    base_log = (
+        f"[LLM改动算子明细] {llm_diff_text}\n"
+        f"[LLM完整改动原因] {full_reason}"
+    )
+
+    if not was_dedup_mutated:
+        return base_log
+
+    mutation_diff_text = format_transition_diff(llm_arch, final_arch)
+    net_diff_text = format_transition_diff(prev_arch, final_arch)
+    dedup_addon = (
+        f"\n[系统去重随机变异拼接记录] 由于 LLM 提议编码 `{llm_arch}` 与已查询过真实性能的"
+        f"历史个体重复，系统对其执行随机变异直至不重复，得到实际新编码 `{final_arch}`。"
+        f"随机变异引入的算子改动为：{mutation_diff_text}；"
+        f"综合后相对上一轮原编码 `{prev_arch}` 的实际总算子变化为：{net_diff_text}。"
+    )
+    return base_log + dedup_addon
+
+
+@dataclass
+class Particle:
+    """A single particle in the LLM-assisted PSO swarm."""
+
+    particle_id: int
+    current: ArchSnapshot
+    pbest: ArchSnapshot
+    inertia: Optional[InertiaRecord] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "particle_id": self.particle_id,
+            "current": self.current.to_dict(),
+            "pbest": self.pbest.to_dict(),
+            "inertia": self.inertia.to_dict() if self.inertia is not None else None,
+        }

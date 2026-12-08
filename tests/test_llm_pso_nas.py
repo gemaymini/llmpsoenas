@@ -1,0 +1,378 @@
+"""Unit and end-to-end integration tests for LLM-PSO-NAS."""
+
+from __future__ import annotations
+
+import io
+import json
+import random
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from llm_pso_nas.benchmark import MockNASBench201Evaluator
+from llm_pso_nas.config import (
+    BenchmarkConfig,
+    ExperimentConfig,
+    LLMConfig,
+    PSOConfig,
+    ProxyConfig,
+)
+from llm_pso_nas.llm.client import BaseLLMClient, LLMResponse, MockLLMClient, OpenAILLMClient
+from llm_pso_nas.llm.prompt import build_pso_batch_prompt, parse_llm_batch_proposals
+from llm_pso_nas.optimizer import LLMPSONASOptimizer
+from llm_pso_nas.proxies import BaseProxyEvaluator, build_proxy_evaluator, register_proxy
+from llm_pso_nas.search_space import (
+    arch_str_to_ops,
+    diff_architectures,
+    has_active_path,
+    is_valid_arch_str,
+    mutate_until_unique,
+    normalize_arch_str,
+    ops_to_arch_str,
+)
+
+try:
+    import torch  # noqa: F401
+
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+
+class TestNASBench201Space(unittest.TestCase):
+    def test_roundtrip_and_validation(self) -> None:
+        arch = "|nor_conv_3x3~0|+|nor_conv_1x1~0|skip_connect~1|+|avg_pool_3x3~0|none~1|nor_conv_3x3~2|"
+        self.assertTrue(is_valid_arch_str(arch))
+        ops = arch_str_to_ops(arch)
+        self.assertEqual(
+            ops,
+            (
+                "nor_conv_3x3",
+                "nor_conv_1x1",
+                "skip_connect",
+                "avg_pool_3x3",
+                "none",
+                "nor_conv_3x3",
+            ),
+        )
+        self.assertEqual(ops_to_arch_str(ops), arch)
+        # Whitespace tolerance
+        spaced = f"  `{arch.replace('+', ' + ')}`  "
+        self.assertEqual(normalize_arch_str(spaced), arch)
+
+        # Invalid operator or node index
+        self.assertFalse(
+            is_valid_arch_str(
+                "|max_pool_3x3~0|+|none~0|none~1|+|none~0|none~1|none~2|"
+            )
+        )
+        self.assertFalse(
+            is_valid_arch_str(
+                "|none~1|+|none~0|none~1|+|none~0|none~1|none~2|"
+            )
+        )
+
+    def test_connectivity_detection(self) -> None:
+        all_none = "|none~0|+|none~0|none~1|+|none~0|none~1|none~2|"
+        self.assertFalse(has_active_path(all_none))
+
+        dead_end = "|nor_conv_3x3~0|+|none~0|nor_conv_3x3~1|+|none~0|none~1|none~2|"
+        self.assertFalse(has_active_path(dead_end))
+
+        active_chain = "|nor_conv_3x3~0|+|none~0|nor_conv_1x1~1|+|none~0|none~1|skip_connect~2|"
+        self.assertTrue(has_active_path(active_chain))
+
+    def test_diff_and_dedup_mutation(self) -> None:
+        a = "|nor_conv_3x3~0|+|none~0|none~1|+|skip_connect~0|none~1|none~2|"
+        b = "|nor_conv_1x1~0|+|none~0|none~1|+|avg_pool_3x3~0|none~1|none~2|"
+        diffs = diff_architectures(a, b)
+        self.assertEqual(len(diffs), 2)
+        self.assertEqual(diffs[0].edge_name, "0->1")
+        self.assertEqual(diffs[1].edge_name, "0->3")
+
+        rng = random.Random(123)
+        mut_arch, mut_diffs = mutate_until_unique(a, forbidden={a}, rng=rng)
+        self.assertNotEqual(mut_arch, a)
+        self.assertEqual(len(mut_diffs), 1)  # Minimal 1-hop mutation when neighbors are free
+
+
+class TestLLMClientAndPrompt(unittest.TestCase):
+    def test_openai_payload_has_low_reasoning_effort(self) -> None:
+        cfg = LLMConfig(
+            model="gpt-6.1-sol",
+            api_base="https://token0001.com/v1",
+            api_key="test-key-123",
+            reasoning_effort="low",
+        )
+        client = OpenAILLMClient(cfg)
+        # Force urllib path to inspect exact HTTP JSON payload deterministically
+        client._sdk_client = None
+
+        captured_req = {}
+
+        class DummyHTTPResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                body = {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "<think>internal low thought</think>{\"particles\": []}",
+                                "reasoning_content": "thought trace",
+                            }
+                        }
+                    ],
+                    "usage": {"total_tokens": 42},
+                }
+                return json.dumps(body).encode("utf-8")
+
+        def fake_urlopen(req, timeout=0):
+            captured_req["url"] = req.full_url
+            captured_req["headers"] = dict(req.header_items())
+            captured_req["json"] = json.loads(req.data.decode("utf-8"))
+            return DummyHTTPResponse()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            resp = client.generate("hello")
+
+        self.assertEqual(captured_req["url"], "https://token0001.com/v1/chat/completions")
+        self.assertEqual(captured_req["json"]["model"], "gpt-6.1-sol")
+        self.assertEqual(captured_req["json"]["reasoning_effort"], "low")
+        self.assertNotIn("temperature", captured_req["json"])
+        self.assertEqual(resp.content, '{"particles": []}')
+        self.assertEqual(resp.reasoning_content, "thought trace")
+
+
+class ScriptedDuplicateLLM(BaseLLMClient):
+    """Deterministic LLM double that forces duplicate proposals and long reasons."""
+
+    def __init__(self) -> None:
+        self.prompts_seen: list[str] = []
+
+    def generate(self, user_prompt: str, system_prompt=None) -> LLMResponse:
+        self.prompts_seen.append(user_prompt)
+        # Extract each particle ID and its pbest encoding (which is guaranteed already queried!)
+        import re
+
+        pattern = re.compile(
+            r"### 粒子 ID:\s*(\d+).*?pbest 编码:\s*`([^`]+)`",
+            flags=re.DOTALL,
+        )
+        items = []
+        long_explanation = (
+            "这是一段非常完整且绝不能被截断的详细架构改进理由："
+            "通过对比认知项pbest与社会项gbest，将主干跳跃边与3x3卷积特征提取分支对齐，提升梯度传播效率。"
+        )
+        for m in pattern.finditer(user_prompt):
+            pid = int(m.group(1))
+            dup_arch = m.group(2).strip()  # Intentionally duplicate an already-queried arch!
+            items.append(
+                {
+                    "particle_id": pid,
+                    "new_encoding": dup_arch,
+                    "reason": long_explanation,
+                }
+            )
+        return LLMResponse(content=json.dumps({"particles": items}, ensure_ascii=False))
+
+
+class FlatProxyEvaluator(BaseProxyEvaluator):
+    """Returns decreasing score after init so no post-init queries improve gbest, testing warmup+early-stop."""
+
+    def __init__(self) -> None:
+        super().__init__(use_cache=False)
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return "FlatTestProxy"
+
+    def _compute_score(self, arch_str: str) -> float:
+        self.calls += 1
+        # Initial N particles get high proxy score (100.0), subsequent candidates get lower (10.0)
+        return 100.0 if self.calls <= 4 else 10.0
+
+
+class TestLLMPSOIntegration(unittest.TestCase):
+    def test_dedup_splicing_and_prompt_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = ExperimentConfig(
+                proxy=ProxyConfig(proxy_name="param_count"),
+                benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
+                pso=PSOConfig(
+                    num_particles=4,
+                    llm_batch_size=2,
+                    max_iters=2,
+                    warmup_iters=1,
+                    early_stop_patience=2,
+                    seed=7,
+                    output_dir=tmpdir,
+                ),
+            )
+            proxy = build_proxy_evaluator("param_count")
+            bench = MockNASBench201Evaluator(dataset="cifar10")
+            scripted_llm = ScriptedDuplicateLLM()
+
+            opt = LLMPSONASOptimizer(
+                cfg=cfg,
+                proxy_evaluator=proxy,
+                benchmark_evaluator=bench,
+                llm_client=scripted_llm,
+            )
+            result = opt.run()
+
+            # Check all 6 prompt sections exist in every prompt
+            for p_text in scripted_llm.prompts_seen:
+                for heading in (
+                    "## 1. 角色定义",
+                    "## 2. 搜索空间定义",
+                    "## 3. 链式思考流程",
+                    "## 4. 输出格式约束",
+                    "## 5. 一小批粒子【粒子编码、惯性、认知、社会】",
+                    "## 6. 任务",
+                ):
+                    self.assertIn(heading, p_text)
+
+            # First round prompts must have empty inertia
+            self.assertIn("初代初始化粒子，尚无上一轮改动日志", scripted_llm.prompts_seen[0])
+
+            # Second round prompts must contain spliced deduplication log AND untruncated LLM reason
+            round2_prompt = scripted_llm.prompts_seen[2]
+            self.assertIn("这是一段非常完整且绝不能被截断的详细架构改进理由", round2_prompt)
+            self.assertIn("[系统去重随机变异拼接记录]", round2_prompt)
+
+            # Verify inertia encoding consistency on all particles
+            for particle in result.final_particles:
+                self.assertIsNotNone(particle.inertia)
+                assert particle.inertia is not None
+                self.assertEqual(particle.inertia.new_arch, particle.current.arch_str)
+                self.assertTrue(particle.inertia.was_dedup_mutated)
+
+            # Verify output artifact written
+            self.assertTrue((Path(tmpdir) / "search_result.json").exists())
+
+    def test_warmup_and_early_stopping_exact_rounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 4 particles, warmup_iters = 3, patience = 2, max_iters = 20
+            # With FlatProxyEvaluator, gbest never improves after initialization.
+            # Iterations 1, 2, 3 are warmup (patience stays 0).
+            # Iteration 4 -> patience = 1; Iteration 5 -> patience = 2 -> STOP at iter 5!
+            cfg = ExperimentConfig(
+                benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
+                pso=PSOConfig(
+                    num_particles=4,
+                    llm_batch_size=4,
+                    max_iters=20,
+                    enable_early_stopping=True,
+                    warmup_iters=3,
+                    early_stop_patience=2,
+                    seed=99,
+                    output_dir=tmpdir,
+                ),
+            )
+            proxy = FlatProxyEvaluator()
+            bench = MockNASBench201Evaluator(dataset="cifar10")
+            scripted_llm = ScriptedDuplicateLLM()
+
+            opt = LLMPSONASOptimizer(
+                cfg=cfg,
+                proxy_evaluator=proxy,
+                benchmark_evaluator=bench,
+                llm_client=scripted_llm,
+            )
+            result = opt.run()
+
+            self.assertEqual(result.total_iterations_run, 5)
+            self.assertIn("early_stopping", result.stop_reason)
+            self.assertEqual([h.no_improve_counter for h in result.history], [0, 0, 0, 1, 2])
+            # Also verify no true queries happened after init because proxy score (10.0) < pbest (100.0)
+            self.assertEqual(result.total_unique_true_queries, 4)
+            for p in result.final_particles:
+                self.assertIsNone(p.current.true_val_acc)
+
+    def test_custom_proxy_registration(self) -> None:
+        @register_proxy("unit_test_loss_proxy")
+        class DummyLossProxy(BaseProxyEvaluator):
+            @property
+            def name(self) -> str:
+                return "DummyLoss"
+
+            @property
+            def higher_is_better(self) -> bool:
+                return False
+
+            def _compute_score(self, arch_str: str) -> float:
+                return float(arch_str.count("none"))
+
+        evaluator = build_proxy_evaluator("unit_test_loss_proxy")
+        self.assertFalse(evaluator.higher_is_better)
+        self.assertTrue(evaluator.is_better(1.0, 3.0))
+
+    def test_mock_llm_end_to_end_no_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = ExperimentConfig(
+                proxy=ProxyConfig(proxy_name="param_count"),
+                benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
+                pso=PSOConfig(
+                    num_particles=4,
+                    llm_batch_size=2,
+                    max_iters=3,
+                    warmup_iters=1,
+                    early_stop_patience=2,
+                    seed=123,
+                    output_dir=tmpdir,
+                ),
+            )
+            opt = LLMPSONASOptimizer(
+                cfg=cfg,
+                proxy_evaluator=build_proxy_evaluator("param_count"),
+                benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
+                llm_client=MockLLMClient(seed=123),
+            )
+            result = opt.run()
+            self.assertGreaterEqual(result.best_val_acc, 50.0)
+            for p in result.final_particles:
+                assert p.inertia is not None
+                self.assertNotIn("系统容错回退", p.inertia.modification_reason)
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch not installed in current test interpreter")
+class TestZenScorePyTorch(unittest.TestCase):
+    def test_zenscore_connected_vs_disconnected(self) -> None:
+        zen = build_proxy_evaluator(
+            "zenscore",
+            resolution=32,
+            num_classes=10,
+            batch_size=4,
+            repeat=2,
+            device="cpu",
+            deterministic_eval_seed=42,
+        )
+        disconnected = "|none~0|+|none~0|none~1|+|none~0|none~1|none~2|"
+        rich_arch = (
+            "|nor_conv_3x3~0|+|nor_conv_3x3~0|nor_conv_3x3~1|+"
+            "|skip_connect~0|nor_conv_1x1~1|nor_conv_3x3~2|"
+        )
+        light_arch = (
+            "|skip_connect~0|+|none~0|skip_connect~1|+|skip_connect~0|none~1|none~2|"
+        )
+
+        s_disc = zen.evaluate(disconnected)
+        s_rich = zen.evaluate(rich_arch)
+        s_light = zen.evaluate(light_arch)
+
+        self.assertEqual(s_disc, -1e9)
+        self.assertGreater(s_rich, s_light)
+        # Deterministic with cache cleared
+        zen.clear_cache()
+        self.assertAlmostEqual(s_rich, zen.evaluate(rich_arch), places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

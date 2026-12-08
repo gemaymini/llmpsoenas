@@ -1,0 +1,6 @@
+torch>=2.0.0
+numpy>=1.24.0
+openai>=1.40.0
+# Optional official benchmark packages (install whichever matches your benchmark file):
+# nas-bench-201
+# nats_bench

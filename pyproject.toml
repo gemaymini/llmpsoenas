@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-pso-nas"
+version = "0.1.0"
+description = "LLM-assisted Particle Swarm Optimization for Neural Architecture Search on NAS-Bench-201 with Zen-Score"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.0.0",
+    "numpy>=1.24.0",
+    "openai>=1.40.0",
+]
+
+[project.optional-dependencies]
+benchmark = [
+    "nas-bench-201>=2.0",
+    "nats_bench>=1.8",
+]
+dev = [
+    "pytest>=7.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["llm_pso_nas*"]
