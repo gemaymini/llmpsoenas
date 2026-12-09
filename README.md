@@ -14,7 +14,7 @@
    - **惯性（Inertia）**：上一轮原编码、代理/真实性能、新编码、代理/真实性能、完整不截断的 LLM 改动原因（若触发去重随机变异，自动拼接随机变异算子变化）；
    - **认知（Cognitive）**：当前编码与 `pbest` 的逐边算子差异及代理/真实性能对比；
    - **社会（Social）**：当前编码与 `gbest` 的逐边算子差异及代理/真实性能对比；
-   - 默认调用 `model="gpt-6.1-sol"`，`api_base="https://token0001.com/v1"`，开启思考模式 `reasoning_effort="low"`。
+   - 默认调用 `model="deepseek-v4.1-flash"`，`api_base="https://token0001.com/v1"`，开启低强度思考模式 `thinking={"type": "enabled"}` + `reasoning_effort="low"`（也可传 `--no-thinking` 切换为非思考极速模式）。
 4. **代理门控真实查询、去重变异与带 Warmup 的早停**：
    - 搜索过程仅查询验证集真实精度（严防测试集泄漏），搜索结束后对最佳验证集个体查询一次测试集真实精度作为最终结果；
    - 前 `k` 轮 `warmup` 不计入早停耐心轮数。
@@ -43,22 +43,23 @@ python main.py --mock --proxy param_count --num-particles 6 --llm-batch-size 3 -
 ### 3. 正式实验运行
 
 ```bash
-export OPENAI_API_KEY="your-api-key"
+export DEEPSEEK_API_KEY="your-api-key"   # 也兼容 OPENAI_API_KEY / LLM_API_KEY 或当前目录 .env
 python main.py \
-  --model "gpt-6.1-sol" \
+  --model "deepseek-v4.1-flash" \
   --api-base "https://token0001.com/v1" \
   --reasoning-effort low \
-  --benchmark-path /Users/gemaymini/Project/LLM-NAS/data/NAS-Bench-201-v1_1-096897.acc_cache.pkl \
+  --benchmark-path ~/nas/NAS-Bench-201-v1_1-096897.acc_cache.pkl \
   --dataset cifar10 \
   --proxy zenscore \
-  --num-particles 20 \
-  --llm-batch-size 5 \
+  --num-particles 16 \
+  --llm-batch-size 4 \
   --max-iters 15 \
   --warmup-iters 10 \
   --patience 3 \
   --output-dir outputs/cifar10_baseline
 ```
-> `--benchmark-path` 支持直接传入 `.acc_cache.pkl`（推荐，毫秒级加载且自动将 `[0, 1]` 精度转换为百分比 `%`）、原始 `.pth` 文件、NATS-Bench 目录或预导出的 `.json` 查找表。
+> - `--no-thinking`（或 `--reasoning-effort none`）：对 `deepseek-v4.1-flash` 显式发送 `thinking={"type": "disabled"}` 关闭思考链。
+> - `--benchmark-path` 支持直接传入 `.acc_cache.pkl`（推荐，毫秒级加载且自动将 `[0, 1]` 精度转换为百分比 `%`）、原始 `.pth` 文件、NATS-Bench 目录或预导出的 `.json` 查找表。
 
 ### 4. 拓展新的代理评估指标
 

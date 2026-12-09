@@ -22,27 +22,89 @@ DATASET_DEFAULT_RESOLUTION = {
 }
 
 
+def _read_dotenv_vars(dotenv_path: str = ".env") -> dict[str, str]:
+    """Read key-value pairs from a local `.env` file if present (zero external dependency)."""
+    vals: dict[str, str] = {}
+    if not os.path.isfile(dotenv_path):
+        return vals
+    try:
+        with open(dotenv_path, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                if key and val:
+                    vals[key] = val
+    except OSError:
+        pass
+    return vals
+
+
+def resolve_llm_api_key(
+    model: str = "deepseek-v4.1-flash",
+    explicit_key: Optional[str] = None,
+    dotenv_path: str = ".env",
+) -> Optional[str]:
+    """Resolve API key from explicit value, environment variables, or `.env`.
+
+    For `deepseek*` models, prefers `LLM_API_KEY` -> `DEEPSEEK_API_KEY` -> `OPENAI_API_KEY`
+    so environments with separate DeepSeek and OpenAI tokens pick the DeepSeek token automatically.
+    """
+    if explicit_key:
+        return explicit_key
+    dotenv_vars = _read_dotenv_vars(dotenv_path=dotenv_path)
+
+    def _lookup(var_name: str) -> Optional[str]:
+        return os.environ.get(var_name) or dotenv_vars.get(var_name)
+
+    if "deepseek" in (model or "").lower():
+        order = ("LLM_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY")
+    else:
+        order = ("LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
+
+    for name in order:
+        found = _lookup(name)
+        if found:
+            return found
+    return None
+
+
 @dataclass
 class LLMConfig:
-    """Configuration for the OpenAI-compatible reasoning LLM."""
+    """Configuration for OpenAI-compatible and DeepSeek reasoning/chat LLMs."""
 
-    model: str = "gpt-6.1-sol"
+    model: str = "deepseek-v4.1-flash"
     api_base: str = "https://token0001.com/v1"
-    api_key: Optional[str] = field(
-        default_factory=lambda: os.environ.get("OPENAI_API_KEY")
-        or os.environ.get("LLM_API_KEY")
-    )
-    # Thinking / reasoning effort setting ("low" as required)
+    api_key: Optional[str] = None
+    # Thinking / reasoning effort setting ("low", "medium", "high", "minimal", or None/"none" to disable)
     reasoning_effort: Optional[str] = "low"
+    # Explicit DeepSeek V4 thinking toggle:
+    #   None  -> auto (enabled if reasoning_effort is set, disabled if reasoning_effort is None/"none")
+    #   True  -> send `thinking: {"type": "enabled"}`
+    #   False -> send `thinking: {"type": "disabled"}` (non-thinking fast chat mode)
+    thinking: Optional[bool] = None
     # Endpoint style: "chat_completions" (/v1/chat/completions) or "responses" (/v1/responses)
     api_mode: Literal["chat_completions", "responses"] = "chat_completions"
-    timeout: float = 180.0
+    timeout: float = 300.0
     max_retries: int = 3
     retry_backoff: float = 2.0
     max_completion_tokens: Optional[int] = None
-    # Note: many reasoning models disallow temperature when reasoning_effort is set.
-    # Leave None by default; set explicitly only if supported by your endpoint.
+    # Note: many reasoning models disallow temperature when thinking/reasoning_effort is active.
+    # Leave None by default; set explicitly only if supported by your endpoint/mode.
     temperature: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.api_key is None:
+            self.api_key = resolve_llm_api_key(model=self.model)
 
 
 @dataclass

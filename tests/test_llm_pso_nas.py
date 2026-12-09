@@ -5,10 +5,12 @@ from __future__ import annotations
 import io
 import itertools
 import json
+import os
 import pickle
 import random
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +25,7 @@ from llm_pso_nas.config import (
     LLMConfig,
     PSOConfig,
     ProxyConfig,
+    resolve_llm_api_key,
 )
 from llm_pso_nas.llm.client import BaseLLMClient, LLMResponse, MockLLMClient, OpenAILLMClient
 from llm_pso_nas.llm.prompt import build_pso_batch_prompt, parse_llm_batch_proposals
@@ -154,6 +157,191 @@ class TestLLMClientAndPrompt(unittest.TestCase):
         self.assertNotIn("temperature", captured_req["json"])
         self.assertEqual(resp.content, '{"particles": []}')
         self.assertEqual(resp.reasoning_content, "thought trace")
+
+    def test_deepseek_v4_1_flash_thinking_and_non_thinking_payloads(self) -> None:
+        # 1. Default thinking enabled (`reasoning_effort="low"`)
+        cfg_think = LLMConfig(
+            model="deepseek-v4.1-flash",
+            api_base="https://token0001.com/v1",
+            api_key="ds-test-key",
+            reasoning_effort="low",
+        )
+        client_think = OpenAILLMClient(cfg_think)
+        client_think._sdk_client = None
+
+        captured_payloads = []
+
+        class DummyDSResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                body = {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": '{"particles": []}',
+                                "reasoning_content": "deepseek chain of thought",
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+                }
+                return json.dumps(body).encode("utf-8")
+
+        def fake_urlopen(req, timeout=0):
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            return DummyDSResponse()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            resp = client_think.generate("optimize swarm")
+
+        self.assertEqual(captured_payloads[0]["model"], "deepseek-v4.1-flash")
+        self.assertEqual(captured_payloads[0]["thinking"], {"type": "enabled"})
+        self.assertEqual(captured_payloads[0]["reasoning_effort"], "low")
+        self.assertEqual(captured_payloads[0]["max_tokens"], 8192)
+        self.assertNotIn("max_completion_tokens", captured_payloads[0])
+        self.assertEqual(resp.content, '{"particles": []}')
+        self.assertEqual(resp.reasoning_content, "deepseek chain of thought")
+
+        # 2. Thinking explicitly disabled (`thinking=False` / `--no-thinking`)
+        cfg_fast = LLMConfig(
+            model="deepseek-v4.1-flash",
+            api_base="https://token0001.com/v1",
+            api_key="ds-test-key",
+            reasoning_effort="low",
+            thinking=False,
+        )
+        client_fast = OpenAILLMClient(cfg_fast)
+        client_fast._sdk_client = None
+        captured_payloads.clear()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            client_fast.generate("optimize swarm fast")
+
+        self.assertEqual(captured_payloads[0]["thinking"], {"type": "disabled"})
+        self.assertNotIn("reasoning_effort", captured_payloads[0])
+
+        # 3. SDK `extra_body` path for DeepSeek
+        sdk_calls = []
+
+        class FakeChoice:
+            finish_reason = "stop"
+
+            class message:
+                content = '{"particles": []}'
+                reasoning_content = "sdk thought"
+
+        class FakeCompletion:
+            choices = [FakeChoice()]
+            usage = None
+
+        class FakeSDK:
+            class chat:
+                class completions:
+                    @staticmethod
+                    def create(**kwargs):
+                        sdk_calls.append(kwargs)
+                        return FakeCompletion()
+
+        client_sdk = OpenAILLMClient(cfg_think)
+        client_sdk._sdk_client = FakeSDK()
+        resp_sdk = client_sdk.generate("hello sdk")
+        self.assertEqual(
+            sdk_calls[0]["extra_body"],
+            {"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+        )
+        self.assertEqual(sdk_calls[0]["max_tokens"], 8192)
+        self.assertEqual(resp_sdk.reasoning_content, "sdk thought")
+
+    def test_deepseek_api_key_priority_and_400_fallback_and_402_fast_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dotenv_file = Path(tmpdir) / ".env"
+            dotenv_file.write_text('DEEPSEEK_API_KEY="dotenv-ds-key"\n', encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"OPENAI_API_KEY": "env-openai-key"},
+                clear=True,
+            ):
+                # DeepSeek model prefers DEEPSEEK_API_KEY (even from .env) over OPENAI_API_KEY
+                self.assertEqual(
+                    resolve_llm_api_key("deepseek-v4.1-flash", dotenv_path=str(dotenv_file)),
+                    "dotenv-ds-key",
+                )
+                # Non-DeepSeek model prefers OPENAI_API_KEY
+                self.assertEqual(
+                    resolve_llm_api_key("gpt-6.1-sol", dotenv_path=str(dotenv_file)),
+                    "env-openai-key",
+                )
+
+        # HTTP 400 fallback when upstream relay rejects `reasoning_effort`
+        cfg = LLMConfig(
+            model="deepseek-v4.1-flash",
+            api_base="https://token0001.com/v1",
+            api_key="ds-test-key",
+            reasoning_effort="low",
+        )
+        client = OpenAILLMClient(cfg)
+        client._sdk_client = None
+        seen_bodies = []
+
+        class OkResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    {"choices": [{"finish_reason": "stop", "message": {"content": '{"particles": []}'}}]}
+                ).encode("utf-8")
+
+        def urlopen_400_then_ok(req, timeout=0):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_bodies.append(body)
+            if "reasoning_effort" in body:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},  # type: ignore[arg-type]
+                    io.BytesIO(b'{"error": "unknown field reasoning_effort"}'),
+                )
+            return OkResp()
+
+        with patch("urllib.request.urlopen", side_effect=urlopen_400_then_ok):
+            resp = client.generate("test fallback")
+
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertIn("reasoning_effort", seen_bodies[0])
+        self.assertNotIn("reasoning_effort", seen_bodies[1])
+        self.assertEqual(seen_bodies[1]["thinking"], {"type": "enabled"})
+        self.assertEqual(resp.content, '{"particles": []}')
+
+        # HTTP 402 fails fast in 1 attempt instead of burning 3 retries
+        calls_402 = 0
+
+        def urlopen_402(req, timeout=0):
+            nonlocal calls_402
+            calls_402 += 1
+            raise urllib.error.HTTPError(
+                req.full_url,
+                402,
+                "Payment Required",
+                {},  # type: ignore[arg-type]
+                io.BytesIO(b'{"error": {"code": "insufficient_quota"}}'),
+            )
+
+        with patch("urllib.request.urlopen", side_effect=urlopen_402):
+            with self.assertRaises(RuntimeError) as ctx:
+                client.generate("test 402")
+        self.assertEqual(calls_402, 1)
+        self.assertIn("after 1 attempt(s)", str(ctx.exception))
 
 
 class ScriptedDuplicateLLM(BaseLLMClient):

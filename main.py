@@ -25,7 +25,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
 
     # LLM parameters
-    parser.add_argument("--model", type=str, default="gpt-6.1-sol", help="LLM model name")
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="deepseek-v4.1-flash",
+        help="LLM model name (default: deepseek-v4.1-flash)",
+    )
     parser.add_argument(
         "--api-base",
         type=str,
@@ -36,14 +41,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--api-key",
         type=str,
         default=None,
-        help="LLM API key (defaults to OPENAI_API_KEY / LLM_API_KEY env var)",
+        help="LLM API key (defaults to LLM_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY or .env)",
     )
     parser.add_argument(
         "--reasoning-effort",
         type=str,
         default="low",
-        choices=["low", "medium", "high", "minimal"],
-        help="Thinking/reasoning effort strength (default: low)",
+        choices=["low", "medium", "high", "minimal", "none"],
+        help="Thinking/reasoning effort strength (default: low; pass 'none' to disable thinking)",
+    )
+    parser.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Explicitly disable thinking mode (for DeepSeek V4 sends thinking={'type': 'disabled'})",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Optional max output tokens override (defaults to 8192 for DeepSeek models)",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Optional sampling temperature",
     )
     parser.add_argument(
         "--api-mode",
@@ -143,14 +165,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parse_args(argv)
 
+    thinking_flag: bool | None = False if args.no_thinking else None
+    effort_val: str | None = None if args.reasoning_effort == "none" else args.reasoning_effort
     llm_cfg = LLMConfig(
         model=args.model,
         api_base=args.api_base,
-        reasoning_effort=args.reasoning_effort,
+        api_key=args.api_key,
+        reasoning_effort=effort_val,
+        thinking=thinking_flag,
         api_mode=args.api_mode,
+        max_completion_tokens=args.max_tokens,
+        temperature=args.temperature,
     )
-    if args.api_key:
-        llm_cfg.api_key = args.api_key
 
     proxy_cfg = ProxyConfig(
         proxy_name=args.proxy,
