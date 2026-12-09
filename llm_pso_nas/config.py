@@ -70,8 +70,8 @@ class ProxyConfig:
 class BenchmarkConfig:
     """Configuration for NAS-Bench-201 / NATS-Bench true performance oracle."""
 
-    # "nasbench201", "nats_bench", "json_table", or "mock"
-    backend: Literal["auto", "nasbench201", "nats_bench", "json_table", "mock"] = "auto"
+    # "auto", "nasbench201", "nats_bench", "pkl_cache", "json_table", or "mock"
+    backend: Literal["auto", "nasbench201", "nats_bench", "pkl_cache", "json_table", "mock"] = "auto"
     benchmark_path: Optional[str] = field(
         default_factory=lambda: os.environ.get("NASBENCH201_PATH")
     )

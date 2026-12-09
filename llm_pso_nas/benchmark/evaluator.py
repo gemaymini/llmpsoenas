@@ -1,4 +1,4 @@
-"""NAS-Bench-201 true performance oracle supporting official APIs, JSON tables, and dry-run mock.
+"""NAS-Bench-201 true performance oracle supporting official APIs, `.acc_cache.pkl`, JSON tables, and dry-run mock.
 
 Follows the official NAS-Bench-201 evaluation protocol (Dong & Yang, ICLR 2020):
 - During search: queries ONLY validation accuracy (`cifar10-valid` x-valid for CIFAR-10,
@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import pickle
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -130,7 +132,7 @@ class NASBench201Evaluator(BaseBenchmarkEvaluator):
         raise ImportError(
             "Neither `nats_bench` nor `nas_201_api` is installed. "
             "Install `pip install nats_bench` or `pip install nas-bench-201`, "
-            "provide a pre-extracted JSON lookup table (`backend='json_table'`), "
+            "provide a `.acc_cache.pkl` cache (`backend='pkl_cache'`) or JSON table (`backend='json_table'`), "
             "or run with `--mock` for dry-run testing."
         )
 
@@ -260,6 +262,134 @@ class JSONTableBenchmarkEvaluator(BaseBenchmarkEvaluator):
         )
 
 
+class PickleCacheBenchmarkEvaluator(BaseBenchmarkEvaluator):
+    """Fast lookup evaluator backed by a pre-extracted `.acc_cache.pkl` pickle cache.
+
+    Supports the `NAS-Bench-201-*.acc_cache.pkl` schema:
+      {
+        "version": 1,
+        "source": {"file": "NAS-Bench-201-v1_1-096897.pth", "size": 5003180601},
+        "datasets": ["cifar10", "cifar100", "ImageNet16-120"],
+        "valid": {"|nor_conv_3x3~0|+...": (c10_val, c100_val, img16_val), ...},
+        "test":  {"|nor_conv_3x3~0|+...": (c10_test, c100_test, img16_test), ...},
+      }
+
+    Accuracies stored as `[0, 1]` ratios are automatically scaled by `100.0` to `[0, 100]`
+    percentages (`%`) to match the NAS-Bench-201 evaluation protocol and prompt formatting.
+    """
+
+    def __init__(
+        self,
+        pkl_path: str,
+        dataset: str = "cifar10",
+        hp: str = "200",
+        random_seed_during_search: bool = False,
+        acc_scale: Optional[float] = None,
+    ) -> None:
+        super().__init__(dataset=dataset)
+        if str(hp) != "200":
+            raise ValueError(
+                f"PickleCacheBenchmarkEvaluator only supports hp='200' (got hp='{hp}'). "
+                "Use the raw .pth benchmark for 12-epoch queries."
+            )
+        if random_seed_during_search:
+            raise ValueError(
+                "PickleCacheBenchmarkEvaluator stores seed-averaged accuracies and does not "
+                "support random_seed_during_search=True. Use the raw .pth benchmark instead."
+            )
+
+        path_obj = Path(pkl_path)
+        if not path_obj.is_file():
+            raise FileNotFoundError(f"Pickle benchmark cache not found: {pkl_path}")
+
+        with path_obj.open("rb") as fh:
+            raw = pickle.load(fh)
+
+        if not isinstance(raw, dict) or not {"datasets", "valid", "test"}.issubset(raw.keys()):
+            raise ValueError(
+                f"Unsupported pickle benchmark cache format in {pkl_path}: "
+                "expected dict with keys ['datasets', 'valid', 'test'], got "
+                f"{list(raw.keys()) if isinstance(raw, dict) else type(raw).__name__}"
+            )
+
+        datasets = list(raw["datasets"])
+        if self.dataset in datasets:
+            lookup_dataset = self.dataset
+        elif self.dataset == "cifar10-valid" and "cifar10" in datasets:
+            lookup_dataset = "cifar10"
+        else:
+            raise ValueError(
+                f"Dataset '{self.dataset}' not found in pickle cache datasets {datasets}."
+            )
+
+        ds_idx = datasets.index(lookup_dataset)
+        raw_valid = raw["valid"]
+        raw_test = raw["test"]
+        if not isinstance(raw_valid, dict) or not isinstance(raw_test, dict):
+            raise ValueError(
+                f"Invalid pickle benchmark cache in {pkl_path}: 'valid' and 'test' must be dicts."
+            )
+
+        self.pkl_path = str(path_obj)
+        self.cache_version = raw.get("version")
+        self.source_info = raw.get("source", {})
+
+        val_map: Dict[str, float] = {}
+        test_map: Dict[str, float] = {}
+        checked_first = False
+
+        for k, vals in raw_valid.items():
+            if not checked_first or (" " in k or "\t" in k or "`" in k):
+                norm_k = normalize_arch_str(k)
+                checked_first = True
+            else:
+                norm_k = k
+            val_map[norm_k] = float(vals[ds_idx])
+
+        checked_first = False
+        for k, vals in raw_test.items():
+            if not checked_first or (" " in k or "\t" in k or "`" in k):
+                norm_k = normalize_arch_str(k)
+                checked_first = True
+            else:
+                norm_k = k
+            test_map[norm_k] = float(vals[ds_idx])
+
+        if acc_scale is not None:
+            scale = float(acc_scale)
+        elif val_map and test_map:
+            max_obs = max(max(val_map.values()), max(test_map.values()))
+            scale = 1.0 if max_obs > 1.0 + 1e-6 else 100.0
+        else:
+            scale = 100.0
+
+        self.acc_scale = scale
+        if scale != 1.0:
+            self._val_table: Dict[str, float] = {k: v * scale for k, v in val_map.items()}
+            self._test_table: Dict[str, float] = {k: v * scale for k, v in test_map.items()}
+        else:
+            self._val_table = val_map
+            self._test_table = test_map
+
+    def _query_validation_impl(self, norm_arch: str) -> float:
+        if norm_arch not in self._val_table:
+            raise KeyError(f"Architecture not found in pickle benchmark cache: {norm_arch}")
+        return self._val_table[norm_arch]
+
+    def _query_test_impl(self, norm_arch: str, val_acc: float) -> FinalTestReport:
+        if norm_arch not in self._test_table:
+            raise KeyError(
+                f"Architecture not found in pickle benchmark cache (test split): {norm_arch}"
+            )
+        return FinalTestReport(
+            arch_str=norm_arch,
+            dataset=self.dataset,
+            val_acc=val_acc,
+            test_acc=self._test_table[norm_arch],
+            arch_index=None,
+        )
+
+
 class MockNASBench201Evaluator(BaseBenchmarkEvaluator):
     """Deterministic synthetic NAS-Bench-201 simulator for dry runs & unit testing.
 
@@ -342,18 +472,55 @@ def build_benchmark_evaluator(cfg: BenchmarkConfig) -> BaseBenchmarkEvaluator:
     if not cfg.benchmark_path:
         raise ValueError(
             "BenchmarkConfig.benchmark_path is required unless backend='mock'. "
-            "Pass `--benchmark-path /path/to/NAS-Bench-201-v1_1-096897.pth` "
-            "(or a `.json` lookup table), set `NASBENCH201_PATH`, "
+            "Pass `--benchmark-path /path/to/NAS-Bench-201-v1_1-096897.acc_cache.pkl` "
+            "(or `.pth` / `.json` lookup table), set `NASBENCH201_PATH`, "
             "or pass `--mock` for a dry-run test."
         )
 
+    lower_path = cfg.benchmark_path.lower()
+
+    if cfg.backend == "pkl_cache" or (
+        cfg.backend == "auto" and lower_path.endswith((".pkl", ".pickle"))
+    ):
+        return PickleCacheBenchmarkEvaluator(
+            pkl_path=cfg.benchmark_path,
+            dataset=cfg.dataset,
+            hp=cfg.hp,
+            random_seed_during_search=cfg.random_seed_during_search,
+        )
+
     if cfg.backend == "json_table" or (
-        cfg.backend == "auto" and cfg.benchmark_path.lower().endswith(".json")
+        cfg.backend == "auto" and lower_path.endswith(".json")
     ):
         return JSONTableBenchmarkEvaluator(
             json_path=cfg.benchmark_path,
             dataset=cfg.dataset,
         )
+
+    if (
+        cfg.backend == "auto"
+        and lower_path.endswith(".pth")
+        and str(cfg.hp) == "200"
+        and not cfg.random_seed_during_search
+    ):
+        sibling_cache = Path(os.path.splitext(cfg.benchmark_path)[0] + ".acc_cache.pkl")
+        try:
+            return NASBench201Evaluator(
+                benchmark_path=cfg.benchmark_path,
+                dataset=cfg.dataset,
+                hp=cfg.hp,
+                backend=cfg.backend,
+                random_seed_during_search=cfg.random_seed_during_search,
+            )
+        except ImportError:
+            if sibling_cache.is_file():
+                return PickleCacheBenchmarkEvaluator(
+                    pkl_path=str(sibling_cache),
+                    dataset=cfg.dataset,
+                    hp=cfg.hp,
+                    random_seed_during_search=cfg.random_seed_during_search,
+                )
+            raise
 
     return NASBench201Evaluator(
         benchmark_path=cfg.benchmark_path,

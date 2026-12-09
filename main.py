@@ -58,13 +58,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--benchmark-path",
         type=str,
         default=None,
-        help="Path to NAS-Bench-201 .pth / NATS-tss directory / pre-exported .json table",
+        help="Path to NAS-Bench-201 .acc_cache.pkl / .pth / NATS-tss directory / .json table",
     )
     parser.add_argument(
         "--benchmark-backend",
         type=str,
         default="auto",
-        choices=["auto", "nasbench201", "nats_bench", "json_table", "mock"],
+        choices=["auto", "nasbench201", "nats_bench", "pkl_cache", "json_table", "mock"],
         help="Benchmark lookup backend",
     )
     parser.add_argument(

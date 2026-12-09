@@ -25,7 +25,8 @@
 
 ```bash
 pip install -r requirements.txt
-# 如使用官方 NAS-Bench-201 / NATS-Bench 权重表文件，选装其一：
+# 如直接传入预提取的 .acc_cache.pkl 或 .json 精度表，无需额外安装 benchmark 包；
+# 如需直接读取 4.7GB 原始 .pth / NATS-Bench 权重表文件，选装其一：
 pip install nats_bench   # 或 pip install nas-bench-201
 ```
 
@@ -47,16 +48,17 @@ python main.py \
   --model "gpt-6.1-sol" \
   --api-base "https://token0001.com/v1" \
   --reasoning-effort low \
-  --benchmark-path /Users/gemaymini/Project/LLM-NAS/data/NAS-Bench-201-v1_1-096897.pth \
+  --benchmark-path /Users/gemaymini/Project/LLM-NAS/data/NAS-Bench-201-v1_1-096897.acc_cache.pkl \
   --dataset cifar10 \
   --proxy zenscore \
-  --num-particles 12 \
-  --llm-batch-size 4 \
-  --max-iters 30 \
-  --warmup-iters 5 \
-  --patience 8 \
+  --num-particles 20 \
+  --llm-batch-size 5 \
+  --max-iters 15 \
+  --warmup-iters 10 \
+  --patience 3 \
   --output-dir outputs/cifar10_baseline
 ```
+> `--benchmark-path` 支持直接传入 `.acc_cache.pkl`（推荐，毫秒级加载且自动将 `[0, 1]` 精度转换为百分比 `%`）、原始 `.pth` 文件、NATS-Bench 目录或预导出的 `.json` 查找表。
 
 ### 4. 拓展新的代理评估指标
 

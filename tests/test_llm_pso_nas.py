@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
+import pickle
 import random
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from llm_pso_nas.benchmark import MockNASBench201Evaluator
+from llm_pso_nas.benchmark import (
+    MockNASBench201Evaluator,
+    PickleCacheBenchmarkEvaluator,
+    build_benchmark_evaluator,
+)
 from llm_pso_nas.config import (
     BenchmarkConfig,
     ExperimentConfig,
@@ -23,6 +29,7 @@ from llm_pso_nas.llm.prompt import build_pso_batch_prompt, parse_llm_batch_propo
 from llm_pso_nas.optimizer import LLMPSONASOptimizer
 from llm_pso_nas.proxies import BaseProxyEvaluator, build_proxy_evaluator, register_proxy
 from llm_pso_nas.search_space import (
+    NAS_BENCH_201_OPS,
     arch_str_to_ops,
     diff_architectures,
     has_active_path,
@@ -353,6 +360,108 @@ class TestLLMPSOIntegration(unittest.TestCase):
             for p in result.final_particles:
                 assert p.inertia is not None
                 self.assertNotIn("[System Fallback]", p.inertia.modification_reason)
+
+
+class TestPickleCacheBenchmarkEvaluator(unittest.TestCase):
+    def test_acc_cache_pkl_auto_detection_and_percentage_scaling(self) -> None:
+        arch_a = "|nor_conv_3x3~0|+|nor_conv_3x3~0|avg_pool_3x3~1|+|skip_connect~0|nor_conv_3x3~1|skip_connect~2|"
+        arch_b = "|avg_pool_3x3~0|+|nor_conv_1x1~0|skip_connect~1|+|nor_conv_1x1~0|skip_connect~1|skip_connect~2|"
+        payload = {
+            "version": 1,
+            "source": {"file": "NAS-Bench-201-v1_1-096897.pth", "size": 5003180601},
+            "datasets": ["cifar10", "cifar100", "ImageNet16-120"],
+            "valid": {
+                arch_a: (0.9076933332, 0.6982666661, 0.4448888876),
+                f"  {arch_b}  ": (0.8198266666, 0.5270000000, 0.2821111108),
+            },
+            "test": {
+                arch_a: (0.9366000000, 0.7029333330, 0.4403333325),
+                arch_b: (0.8586333333, 0.5291333329, 0.2663333329),
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkl_path = Path(tmpdir) / "NAS-Bench-201-v1_1-096897.acc_cache.pkl"
+            with pkl_path.open("wb") as fh:
+                pickle.dump(payload, fh)
+
+            for ds, expected_val, expected_test in [
+                ("cifar10", 90.76933332, 93.66),
+                ("cifar10-valid", 90.76933332, 93.66),
+                ("cifar100", 69.82666661, 70.29333330),
+                ("ImageNet16-120", 44.48888876, 44.03333325),
+            ]:
+                ev = build_benchmark_evaluator(
+                    BenchmarkConfig(
+                        backend="auto",
+                        benchmark_path=str(pkl_path),
+                        dataset=ds,  # type: ignore[arg-type]
+                    )
+                )
+                self.assertIsInstance(ev, PickleCacheBenchmarkEvaluator)
+                val_acc = ev.query_validation(arch_a)
+                self.assertAlmostEqual(val_acc, expected_val, places=5)
+                report = ev.query_final_test(arch_a)
+                self.assertAlmostEqual(report.val_acc, expected_val, places=5)
+                self.assertAlmostEqual(report.test_acc, expected_test, places=5)
+                self.assertEqual(ev.num_unique_queries, 1)
+
+                # Whitespace-padded key lookup
+                val_b = ev.query_validation(arch_b)
+                self.assertGreater(val_b, 20.0)
+                self.assertEqual(ev.num_unique_queries, 2)
+
+            # Unsupported hp / random_seed_during_search must fail explicitly
+            with self.assertRaises(ValueError):
+                PickleCacheBenchmarkEvaluator(str(pkl_path), dataset="cifar10", hp="12")
+            with self.assertRaises(ValueError):
+                PickleCacheBenchmarkEvaluator(
+                    str(pkl_path), dataset="cifar10", random_seed_during_search=True
+                )
+
+    def test_end_to_end_pso_with_pkl_cache(self) -> None:
+        all_archs = [
+            ops_to_arch_str(ops) for ops in itertools.product(NAS_BENCH_201_OPS, repeat=6)
+        ]
+        valid_dict = {arch: (0.88, 0.65, 0.40) for arch in all_archs}
+        test_dict = {arch: (0.915, 0.66, 0.41) for arch in all_archs}
+        payload = {
+            "version": 1,
+            "source": {"file": "NAS-Bench-201-v1_1-096897.pth", "size": 5003180601},
+            "datasets": ["cifar10", "cifar100", "ImageNet16-120"],
+            "valid": valid_dict,
+            "test": test_dict,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkl_path = Path(tmpdir) / "NAS-Bench-201-v1_1-096897.acc_cache.pkl"
+            with pkl_path.open("wb") as fh:
+                pickle.dump(payload, fh)
+
+            cfg = ExperimentConfig(
+                proxy=ProxyConfig(proxy_name="param_count"),
+                benchmark=BenchmarkConfig(
+                    backend="auto",
+                    benchmark_path=str(pkl_path),
+                    dataset="cifar10",
+                ),
+                pso=PSOConfig(
+                    num_particles=4,
+                    llm_batch_size=2,
+                    max_iters=2,
+                    warmup_iters=1,
+                    early_stop_patience=2,
+                    seed=42,
+                    output_dir=tmpdir,
+                ),
+            )
+            opt = LLMPSONASOptimizer(
+                cfg=cfg,
+                proxy_evaluator=build_proxy_evaluator("param_count"),
+                benchmark_evaluator=build_benchmark_evaluator(cfg.benchmark),
+                llm_client=MockLLMClient(seed=42),
+            )
+            result = opt.run()
+            self.assertAlmostEqual(result.best_val_acc, 88.0, places=4)
+            self.assertAlmostEqual(result.final_test_acc, 91.5, places=4)
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in current test interpreter")
