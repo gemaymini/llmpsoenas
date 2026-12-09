@@ -652,6 +652,110 @@ class TestPickleCacheBenchmarkEvaluator(unittest.TestCase):
             self.assertAlmostEqual(result.final_test_acc, 91.5, places=4)
 
 
+class TestMultiSeedRunner(unittest.TestCase):
+    def test_resolve_seed_list_formats(self) -> None:
+        from main import resolve_seed_list
+
+        self.assertEqual(resolve_seed_list(42, 4, None), [42, 43, 44, 45])
+        self.assertEqual(
+            resolve_seed_list(42, 1, ["10, 20, 30-32", "20", "40"]),
+            [10, 20, 30, 31, 32, 40],
+        )
+        with self.assertRaises(ValueError):
+            resolve_seed_list(42, 0, None)
+        with self.assertRaises(ValueError):
+            resolve_seed_list(42, 1, ["50-40"])
+
+    def test_multi_seed_isolation_and_exact_reproducibility(self) -> None:
+        import contextlib
+        from main import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            multi_dir = Path(tmpdir) / "multi_out"
+            single_dir = Path(tmpdir) / "single_102"
+
+            common_args = [
+                "--mock",
+                "--proxy",
+                "param_count",
+                "--num-particles",
+                "4",
+                "--llm-batch-size",
+                "2",
+                "--max-iters",
+                "3",
+                "--warmup-iters",
+                "1",
+                "--patience",
+                "2",
+            ]
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_multi = cli_main(
+                    common_args
+                    + [
+                        "--seed",
+                        "100",
+                        "--num-runs",
+                        "3",
+                        "--output-dir",
+                        str(multi_dir),
+                    ]
+                )
+                rc_single = cli_main(
+                    common_args
+                    + [
+                        "--seed",
+                        "102",
+                        "--output-dir",
+                        str(single_dir),
+                    ]
+                )
+
+            self.assertEqual(rc_multi, 0)
+            self.assertEqual(rc_single, 0)
+
+            summary_path = multi_dir / "multi_seed_summary.json"
+            self.assertTrue(summary_path.is_file())
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(summary["completed_seeds"], [100, 101, 102])
+            self.assertEqual(summary["num_runs_completed"], 3)
+            self.assertIn("val_acc_mean", summary["statistics"])
+            self.assertIn("test_acc_std", summary["statistics"])
+
+            for s in (100, 101, 102):
+                self.assertTrue((multi_dir / f"seed_{s}" / "search_result.json").is_file())
+                self.assertTrue((multi_dir / f"seed_{s}" / "llm_traces.jsonl").is_file())
+
+            # Verify 3rd run (seed 102) in multi-seed mode matches standalone seed 102 identically
+            multi_102 = json.loads(
+                (multi_dir / "seed_102" / "search_result.json").read_text(encoding="utf-8")
+            )
+            standalone_102 = json.loads(
+                (single_dir / "search_result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                multi_102["result"]["best_arch"],
+                standalone_102["result"]["best_arch"],
+            )
+            self.assertEqual(
+                multi_102["result"]["best_val_acc"],
+                standalone_102["result"]["best_val_acc"],
+            )
+            self.assertEqual(
+                multi_102["result"]["final_test_acc"],
+                standalone_102["result"]["final_test_acc"],
+            )
+            self.assertEqual(
+                multi_102["result"]["total_unique_true_queries"],
+                standalone_102["result"]["total_unique_true_queries"],
+            )
+            self.assertEqual(
+                multi_102["queried_val_archive"],
+                standalone_102["queried_val_archive"],
+            )
+
+
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in current test interpreter")
 class TestZenScorePyTorch(unittest.TestCase):
     def test_zenscore_connected_vs_disconnected(self) -> None:

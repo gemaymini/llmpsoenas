@@ -47,6 +47,11 @@ class BaseBenchmarkEvaluator(ABC):
         self.queried_val_archive: Dict[str, float] = {}
         self.total_val_query_calls: int = 0
 
+    def reset_query_archive(self) -> None:
+        """Reset per-run queried architecture archive and counters while retaining loaded benchmark data."""
+        self.queried_val_archive = {}
+        self.total_val_query_calls = 0
+
     @property
     def num_unique_queries(self) -> int:
         return len(self.queried_val_archive)

@@ -56,8 +56,11 @@ python main.py \
   --max-iters 15 \
   --warmup-iters 10 \
   --patience 3 \
+  --seed 42 \
+  --num-runs 5 \
   --output-dir outputs/cifar10_baseline
 ```
+> - `--num-runs N`（或 `--seeds 42,43,44` / `--seeds 42-46`）：单进程连续执行多个随机种子实验（复用 `.acc_cache.pkl` 与确定性 `Zen-Score` 缓存，同时严格隔离每个 seed 的真实查询归档），每个种子保存在 `<output-dir>/seed_<seed>/`，并在 `<output-dir>/multi_seed_summary.json` 中实时汇总各次实验的 `Mean ± Std` 与最佳结果。
 > - `--no-thinking`（或 `--reasoning-effort none`）：对 `deepseek-v4.1-flash` 显式发送 `thinking={"type": "disabled"}` 关闭思考链。
 > - `--benchmark-path` 支持直接传入 `.acc_cache.pkl`（推荐，毫秒级加载且自动将 `[0, 1]` 精度转换为百分比 `%`）、原始 `.pth` 文件、NATS-Bench 目录或预导出的 `.json` 查找表。
 
