@@ -97,6 +97,7 @@ def build_pso_batch_prompt(
     dataset: str = "cifar10",
     iteration: int = 1,
     max_iters: int = 30,
+    show_nasbench201: bool = False,
 ) -> str:
     """Build the 6-section dynamic English PSO prompt for a mini-batch of particles."""
     proxy_direction = (
@@ -116,12 +117,23 @@ def build_pso_batch_prompt(
         "and propose high-yield architectural refinements."
     )
 
-    section_2_space = (
+    space_heading = (
         "## 2. Search Space Definition (NAS-Bench-201)\n"
-        f"The target dataset is `{dataset}`. Architecture quality is evaluated using both the zero-cost "
-        f"proxy metric `{proxy_name}` ({proxy_direction}) and true validation accuracy (`%`, higher is better). "
+        if show_nasbench201
+        else "## 2. Search Space Definition\n"
+    )
+    space_spec_intro = (
         "The search space strictly follows the original NAS-Bench-201 specification:\n\n"
-        "1. **Encoding Format**:\n"
+        if show_nasbench201
+        else "The search space strictly follows the cell-based network specification below:\n\n"
+    )
+
+    section_2_space = (
+        space_heading
+        + f"The target dataset is `{dataset}`. Architecture quality is evaluated using both the zero-cost "
+        f"proxy metric `{proxy_name}` ({proxy_direction}) and true validation accuracy (`%`, higher is better). "
+        + space_spec_intro
+        + "1. **Encoding Format**:\n"
         "   Every cell architecture is uniquely represented by a string of the exact form:\n"
         "   `|op_0_1~0|+|op_0_2~0|op_1_2~1|+|op_0_3~0|op_1_3~1|op_2_3~2|`\n"
         "   - `+` separates the incoming edge groups for Node 1, Node 2, and Node 3 respectively;\n"

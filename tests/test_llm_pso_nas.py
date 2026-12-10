@@ -433,13 +433,15 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 )
                 for heading in (
                     "## 1. Role Definition",
-                    "## 2. Search Space Definition (NAS-Bench-201)",
+                    "## 2. Search Space Definition",
                     "## 3. Chain-of-Thought Workflow",
                     "## 4. Output Format Constraints",
                     "## 5. Particle Mini-Batch [Particle Encoding, Inertia, Cognitive, Social]",
                     "## 6. Task",
                 ):
                     self.assertIn(heading, p_text)
+                self.assertNotIn("NAS-Bench-201", p_text)
+                self.assertNotIn("nasbench201", p_text.lower())
 
             # First round prompts must have empty inertia
             self.assertIn(
@@ -464,6 +466,64 @@ class TestLLMPSOIntegration(unittest.TestCase):
 
             # Verify output artifact written
             self.assertTrue((Path(tmpdir) / "search_result.json").exists())
+
+    def test_show_nasbench201_prompt_and_cli_option(self) -> None:
+        import contextlib
+        from main import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            default_dir = Path(tmpdir) / "default_hidden"
+            shown_dir = Path(tmpdir) / "explicit_shown"
+            base_args = [
+                "--mock",
+                "--proxy",
+                "param_count",
+                "--num-particles",
+                "2",
+                "--llm-batch-size",
+                "2",
+                "--max-iters",
+                "1",
+            ]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    cli_main(base_args + ["--output-dir", str(default_dir)]),
+                    0,
+                )
+                self.assertEqual(
+                    cli_main(
+                        base_args
+                        + ["--show-nasbench201", "--output-dir", str(shown_dir)]
+                    ),
+                    0,
+                )
+
+            default_trace = json.loads(
+                (default_dir / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()[0]
+            )
+            default_res = json.loads(
+                (default_dir / "search_result.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(default_res["config"]["pso"]["show_nasbench201"])
+            self.assertIn("## 2. Search Space Definition\n", default_trace["prompt"])
+            self.assertNotIn("NAS-Bench-201", default_trace["prompt"])
+            self.assertNotIn("nasbench201", default_trace["prompt"].lower())
+
+            shown_trace = json.loads(
+                (shown_dir / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()[0]
+            )
+            shown_res = json.loads(
+                (shown_dir / "search_result.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(shown_res["config"]["pso"]["show_nasbench201"])
+            self.assertIn(
+                "## 2. Search Space Definition (NAS-Bench-201)\n",
+                shown_trace["prompt"],
+            )
+            self.assertIn(
+                "original NAS-Bench-201 specification",
+                shown_trace["prompt"],
+            )
 
     def test_warmup_and_early_stopping_exact_rounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

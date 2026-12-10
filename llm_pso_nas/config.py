@@ -173,7 +173,7 @@ class PSOConfig:
     max_iters: int = 15
     # Early stopping with k-round warmup (first warmup_iters rounds are excluded from patience counting)
     enable_early_stopping: bool = True
-    warmup_iters: int = 7
+    warmup_iters: int = 6
     early_stop_patience: int = 3
     early_stop_min_delta: float = 1e-6
     # Optional budget cap on total true performance queries (None = unlimited within max_iters)
@@ -183,6 +183,8 @@ class PSOConfig:
     gbest_update_mode: Literal["per_batch", "per_iteration"] = "per_batch"
     # Avoid sampling completely disconnected (Node 0 -/-> Node 3) cells during random init/mutation
     avoid_disconnected: bool = False
+    # Whether to explicitly state in the prompt that the search space is NAS-Bench-201 (False by default)
+    show_nasbench201: bool = False
     seed: int = 42
     output_dir: str = "outputs"
 

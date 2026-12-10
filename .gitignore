@@ -3,3 +3,4 @@
 *.pth
 .env
 log.md
+results

@@ -183,6 +183,17 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         help="When to update gbest across mini-batches within an iteration",
     )
     parser.add_argument(
+        "--show-nasbench201",
+        "--show-search-space-name",
+        dest="show_nasbench201",
+        action="store_true",
+        default=_d(False),
+        help=(
+            "Explicitly state in the LLM prompt that the search space is NAS-Bench-201 "
+            "(omitted by default)"
+        ),
+    )
+    parser.add_argument(
         "--seed", type=int, default=_d(42), help="Base random seed (default: 42)"
     )
     parser.add_argument(
@@ -734,6 +745,11 @@ def main(argv: list[str] | None = None) -> int:
                 if "gbest_update_mode" in explicit_keys
                 else saved_exp_cfg.pso.gbest_update_mode
             ),
+            show_nasbench201=(
+                args.show_nasbench201
+                if "show_nasbench201" in explicit_keys
+                else saved_exp_cfg.pso.show_nasbench201
+            ),
             seed=seeds[0],
             output_dir=args.output_dir,
         )
@@ -775,6 +791,7 @@ def main(argv: list[str] | None = None) -> int:
             early_stop_patience=args.patience,
             max_true_queries=args.max_true_queries,
             gbest_update_mode=args.gbest_update_mode,
+            show_nasbench201=args.show_nasbench201,
             seed=seeds[0],
             output_dir=args.output_dir,
         )

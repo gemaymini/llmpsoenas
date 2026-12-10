@@ -414,6 +414,7 @@ class LLMPSONASOptimizer:
             dataset=self.cfg.benchmark.dataset,
             iteration=iteration,
             max_iters=self.cfg.pso.max_iters,
+            show_nasbench201=self.cfg.pso.show_nasbench201,
         )
 
         last_parse_err: Optional[Exception] = None
