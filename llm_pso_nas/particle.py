@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, Optional
 
-from .search_space.nasbench201 import format_transition_diff
+from .search_space.nasbench201 import format_transition_diff, normalize_arch_str
 
 
 def format_optional_acc(acc: Optional[float]) -> str:
@@ -32,6 +32,18 @@ class ArchSnapshot:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ArchSnapshot":
+        return cls(
+            arch_str=normalize_arch_str(str(data["arch_str"])),
+            proxy_score=float(data["proxy_score"]),
+            true_val_acc=(
+                float(data["true_val_acc"])
+                if data.get("true_val_acc") is not None
+                else None
+            ),
+        )
 
 
 @dataclass
@@ -60,6 +72,32 @@ class InertiaRecord:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "InertiaRecord":
+        return cls(
+            prev_arch=normalize_arch_str(str(data["prev_arch"])),
+            prev_proxy_score=float(data["prev_proxy_score"]),
+            prev_true_val_acc=(
+                float(data["prev_true_val_acc"])
+                if data.get("prev_true_val_acc") is not None
+                else None
+            ),
+            new_arch=normalize_arch_str(str(data["new_arch"])),
+            new_proxy_score=float(data["new_proxy_score"]),
+            new_true_val_acc=(
+                float(data["new_true_val_acc"])
+                if data.get("new_true_val_acc") is not None
+                else None
+            ),
+            modification_reason=str(data["modification_reason"]),
+            was_dedup_mutated=bool(data.get("was_dedup_mutated", False)),
+            llm_raw_arch=(
+                normalize_arch_str(str(data["llm_raw_arch"]))
+                if data.get("llm_raw_arch") is not None
+                else None
+            ),
+        )
 
 
 def build_spliced_modification_log(
@@ -114,3 +152,17 @@ class Particle:
             "pbest": self.pbest.to_dict(),
             "inertia": self.inertia.to_dict() if self.inertia is not None else None,
         }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Particle":
+        inertia_raw = data.get("inertia")
+        return cls(
+            particle_id=int(data["particle_id"]),
+            current=ArchSnapshot.from_dict(data["current"]),
+            pbest=ArchSnapshot.from_dict(data["pbest"]),
+            inertia=(
+                InertiaRecord.from_dict(inertia_raw)
+                if inertia_raw is not None
+                else None
+            ),
+        )

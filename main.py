@@ -7,11 +7,12 @@ import dataclasses
 import json
 import logging
 import re
+import shutil
 import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from llm_pso_nas.benchmark import build_benchmark_evaluator
 from llm_pso_nas.config import (
@@ -20,13 +21,27 @@ from llm_pso_nas.config import (
     LLMConfig,
     PSOConfig,
     ProxyConfig,
+    resolve_llm_api_key,
 )
 from llm_pso_nas.llm import build_llm_client
-from llm_pso_nas.optimizer import LLMPSONASOptimizer
+from llm_pso_nas.optimizer import (
+    CHECKPOINT_FILENAME,
+    RESULT_FILENAME,
+    TRACES_FILENAME,
+    LLMPSONASOptimizer,
+    SearchResult,
+    check_terminal_stop_reason,
+    has_resumable_artifact,
+    resolve_resume_artifact_path,
+)
+from llm_pso_nas.optimizer.llm_pso import _atomic_write_json
 from llm_pso_nas.proxies import ProxyRegistry, build_proxy_evaluator
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParser:
+    def _d(val: Any) -> Any:
+        return argparse.SUPPRESS if suppress_defaults else val
+
     parser = argparse.ArgumentParser(
         description="LLM-assisted PSO Neural Architecture Search on NAS-Bench-201 with Zen-Score"
     )
@@ -35,49 +50,50 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--model",
         type=str,
-        default="deepseek-v4.1-flash",
+        default=_d("deepseek-v4.1-flash"),
         help="LLM model name (default: deepseek-v4.1-flash)",
     )
     parser.add_argument(
         "--api-base",
         type=str,
-        default="https://token0001.com/v1",
+        default=_d("https://token0001.com/v1"),
         help="OpenAI-compatible API base URL",
     )
     parser.add_argument(
         "--api-key",
         type=str,
-        default=None,
+        default=_d(None),
         help="LLM API key (defaults to LLM_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY or .env)",
     )
     parser.add_argument(
         "--reasoning-effort",
         type=str,
-        default="low",
+        default=_d("low"),
         choices=["low", "medium", "high", "minimal", "none"],
         help="Thinking/reasoning effort strength (default: low; pass 'none' to disable thinking)",
     )
     parser.add_argument(
         "--no-thinking",
         action="store_true",
+        default=_d(False),
         help="Explicitly disable thinking mode (for DeepSeek V4 sends thinking={'type': 'disabled'})",
     )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=None,
+        default=_d(None),
         help="Optional max output tokens override (defaults to 8192 for DeepSeek models)",
     )
     parser.add_argument(
         "--temperature",
         type=float,
-        default=None,
+        default=_d(None),
         help="Optional sampling temperature",
     )
     parser.add_argument(
         "--api-mode",
         type=str,
-        default="chat_completions",
+        default=_d("chat_completions"),
         choices=["chat_completions", "responses"],
         help="OpenAI endpoint mode (/v1/chat/completions or /v1/responses)",
     )
@@ -86,20 +102,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--benchmark-path",
         type=str,
-        default=None,
+        default=_d(None),
         help="Path to NAS-Bench-201 .acc_cache.pkl / .pth / NATS-tss directory / .json table",
     )
     parser.add_argument(
         "--benchmark-backend",
         type=str,
-        default="auto",
+        default=_d("auto"),
         choices=["auto", "nasbench201", "nats_bench", "pkl_cache", "json_table", "mock"],
         help="Benchmark lookup backend",
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        default="cifar10",
+        default=_d("cifar10"),
         choices=["cifar10", "cifar10-valid", "cifar100", "ImageNet16-120"],
         help="Target NAS-Bench-201 dataset",
     )
@@ -108,75 +124,125 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--proxy",
         type=str,
-        default="zenscore",
+        default=_d("zenscore"),
         choices=ProxyRegistry.available_proxies(),
         help="Zero-cost proxy metric name (default: zenscore)",
     )
-    parser.add_argument("--zen-batch-size", type=int, default=32, help="Zen-Score mini-batch size")
-    parser.add_argument("--zen-repeat", type=int, default=8, help="Zen-Score Monte Carlo repeats")
-    parser.add_argument("--zen-gamma", type=float, default=1e-2, help="Zen-Score perturbation alpha")
-    parser.add_argument("--device", type=str, default="auto", help="PyTorch device (auto/cuda/mps/cpu)")
+    parser.add_argument(
+        "--zen-batch-size", type=int, default=_d(32), help="Zen-Score mini-batch size"
+    )
+    parser.add_argument(
+        "--zen-repeat", type=int, default=_d(8), help="Zen-Score Monte Carlo repeats"
+    )
+    parser.add_argument(
+        "--zen-gamma", type=float, default=_d(1e-2), help="Zen-Score perturbation alpha"
+    )
+    parser.add_argument(
+        "--device", type=str, default=_d("auto"), help="PyTorch device (auto/cuda/mps/cpu)"
+    )
 
     # PSO & early stopping parameters
-    parser.add_argument("--num-particles", type=int, default=12, help="Swarm population size N")
-    parser.add_argument("--llm-batch-size", type=int, default=4, help="Mini-batch size sent to LLM")
-    parser.add_argument("--max-iters", type=int, default=30, help="Maximum PSO iterations")
+    parser.add_argument(
+        "--num-particles", type=int, default=_d(12), help="Swarm population size N"
+    )
+    parser.add_argument(
+        "--llm-batch-size", type=int, default=_d(4), help="Mini-batch size sent to LLM"
+    )
+    parser.add_argument(
+        "--max-iters", type=int, default=_d(30), help="Maximum PSO iterations"
+    )
     parser.add_argument(
         "--warmup-iters",
         type=int,
-        default=5,
+        default=_d(5),
         help="Warmup iterations k excluded from early-stopping patience count",
     )
     parser.add_argument(
         "--patience",
         type=int,
-        default=8,
+        default=_d(8),
         help="Early-stopping patience rounds after warmup",
     )
     parser.add_argument(
         "--no-early-stop",
         action="store_true",
+        default=_d(False),
         help="Disable early stopping",
     )
     parser.add_argument(
         "--max-true-queries",
         type=int,
-        default=None,
+        default=_d(None),
         help="Optional cap on total unique true validation queries",
     )
     parser.add_argument(
         "--gbest-update-mode",
         type=str,
-        default="per_batch",
+        default=_d("per_batch"),
         choices=["per_batch", "per_iteration"],
         help="When to update gbest across mini-batches within an iteration",
     )
-    parser.add_argument("--seed", type=int, default=42, help="Base random seed (default: 42)")
+    parser.add_argument(
+        "--seed", type=int, default=_d(42), help="Base random seed (default: 42)"
+    )
     parser.add_argument(
         "--num-runs",
         "--runs",
         dest="num_runs",
         type=int,
-        default=1,
+        default=_d(1),
         help="Number of consecutive runs using seeds [seed, seed+1, ..., seed+num_runs-1] (default: 1)",
     )
     parser.add_argument(
         "--seeds",
         type=str,
         nargs="+",
-        default=None,
+        default=_d(None),
         help="Explicit list/range of seeds (e.g. `--seeds 42,43,44` or `--seeds 42 43 44` or `--seeds 42-46`)",
     )
-    parser.add_argument("--output-dir", type=str, default="outputs", help="Directory for logs/results")
+    parser.add_argument(
+        "--output-dir", type=str, default=_d("outputs"), help="Directory for logs/results"
+    )
+
+    # Resume flags
+    parser.add_argument(
+        "--resume",
+        "--resume-from",
+        dest="resume",
+        nargs="?",
+        const="auto",
+        default=_d(None),
+        metavar="PATH",
+        help=(
+            "Resume search from previous checkpoint/result logs. "
+            "If PATH is omitted, resumes from `--output-dir`; otherwise loads state from PATH "
+            "(single-run dir, multi-seed dir, checkpoint.json, or search_result.json)."
+        ),
+    )
+    parser.add_argument(
+        "--resume-if-exists",
+        action="store_true",
+        default=_d(False),
+        help="Resume from `--output-dir` if previous logs exist; otherwise start a fresh search.",
+    )
 
     # Dry-run convenience flag
     parser.add_argument(
         "--mock",
         action="store_true",
+        default=_d(False),
         help="Run offline dry-run using MockLLMClient and MockNASBench201Evaluator",
     )
 
-    return parser.parse_args(argv)
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return _build_arg_parser(suppress_defaults=False).parse_args(argv)
+
+
+def parse_explicit_arg_keys(argv: list[str] | None = None) -> Set[str]:
+    return set(vars(_build_arg_parser(suppress_defaults=True).parse_args(argv)).keys())
 
 
 _SEED_RANGE_RE = re.compile(r"^(\d+)\s*-\s*(\d+)$")
@@ -220,15 +286,37 @@ def build_multi_seed_summary_payload(
     proxy_display_name: str,
     planned_seeds: Sequence[int],
     run_records: Sequence[Dict[str, Any]],
+    use_mock_llm: bool = False,
 ) -> Dict[str, Any]:
     """Build aggregated statistics and per-seed records for multi-seed experiments."""
+    n = len(run_records)
+    cfg_dict = dataclasses.asdict(base_cfg)
+    if cfg_dict["llm"].get("api_key"):
+        cfg_dict["llm"]["api_key"] = "***REDACTED***"
+
+    if n == 0:
+        return {
+            "dataset": base_cfg.benchmark.dataset,
+            "model": base_cfg.llm.model,
+            "proxy_metric": proxy_display_name,
+            "use_mock_llm": use_mock_llm,
+            "planned_seeds": list(planned_seeds),
+            "completed_seeds": [],
+            "num_runs_planned": len(planned_seeds),
+            "num_runs_completed": 0,
+            "statistics": None,
+            "best_run_by_val": None,
+            "best_run_by_test": None,
+            "runs": [],
+            "config": cfg_dict,
+        }
+
     val_accs = [float(r["best_val_acc"]) for r in run_records]
     test_accs = [float(r["final_test_acc"]) for r in run_records]
     queries = [int(r["total_unique_true_queries"]) for r in run_records]
     iters = [int(r["total_iterations_run"]) for r in run_records]
     elapsed = [float(r["elapsed_sec"]) for r in run_records]
 
-    n = len(run_records)
     val_std = statistics.stdev(val_accs) if n >= 2 else 0.0
     test_std = statistics.stdev(test_accs) if n >= 2 else 0.0
     q_std = statistics.stdev(queries) if n >= 2 else 0.0
@@ -236,14 +324,11 @@ def build_multi_seed_summary_payload(
     best_by_val = max(run_records, key=lambda r: (r["best_val_acc"], r["final_test_acc"]))
     best_by_test = max(run_records, key=lambda r: (r["final_test_acc"], r["best_val_acc"]))
 
-    cfg_dict = dataclasses.asdict(base_cfg)
-    if cfg_dict["llm"].get("api_key"):
-        cfg_dict["llm"]["api_key"] = "***REDACTED***"
-
     return {
         "dataset": base_cfg.benchmark.dataset,
         "model": base_cfg.llm.model,
         "proxy_metric": proxy_display_name,
+        "use_mock_llm": use_mock_llm,
         "planned_seeds": list(planned_seeds),
         "completed_seeds": [int(r["seed"]) for r in run_records],
         "num_runs_planned": len(planned_seeds),
@@ -272,6 +357,176 @@ def build_multi_seed_summary_payload(
     }
 
 
+_SEED_DIR_RE = re.compile(r"^seed_(-?\d+)$")
+
+
+@dataclasses.dataclass
+class _InspectedResumeTarget:
+    """Metadata discovered from an existing single-seed or multi-seed output path."""
+
+    source_path: Path
+    is_multi_seed: bool
+    saved_config_dict: Optional[Dict[str, Any]] = None
+    saved_use_mock_llm: Optional[bool] = None
+    saved_planned_seeds: Optional[List[int]] = None
+    existing_records_by_seed: Dict[int, Dict[str, Any]] = dataclasses.field(
+        default_factory=dict
+    )
+
+
+def _discover_seed_subdirs(root_dir: Path) -> List[Tuple[int, Path]]:
+    if not root_dir.is_dir():
+        return []
+    found: List[Tuple[int, Path]] = []
+    for child in root_dir.iterdir():
+        if not child.is_dir():
+            continue
+        m = _SEED_DIR_RE.match(child.name)
+        if m and has_resumable_artifact(child):
+            found.append((int(m.group(1)), child))
+    found.sort(key=lambda pair: pair[0])
+    return found
+
+
+def _inspect_resume_target(target: Path) -> Optional[_InspectedResumeTarget]:
+    """Inspect `target` to determine whether it holds single-seed or multi-seed state."""
+    if not target.exists():
+        return None
+
+    # Direct pointer to multi_seed_summary.json -> inspect its parent directory as multi-seed
+    if target.is_file() and target.name == "multi_seed_summary.json":
+        target = target.parent
+
+    # Single-seed file or directory containing top-level checkpoint.json / search_result.json
+    if has_resumable_artifact(target):
+        art_path = resolve_resume_artifact_path(target)
+        raw = json.loads(art_path.read_text(encoding="utf-8"))
+        saved_cfg = raw.get("config") if isinstance(raw.get("config"), dict) else None
+        use_mock = raw.get("use_mock_llm")
+        if use_mock is None and saved_cfg is not None:
+            use_mock = saved_cfg.get("benchmark", {}).get("backend") == "mock"
+        return _InspectedResumeTarget(
+            source_path=target,
+            is_multi_seed=False,
+            saved_config_dict=saved_cfg,
+            saved_use_mock_llm=bool(use_mock) if use_mock is not None else None,
+        )
+
+    # Multi-seed directory containing multi_seed_summary.json and/or seed_<id>/ folders
+    if target.is_dir():
+        summary_path = target / "multi_seed_summary.json"
+        seed_dirs = _discover_seed_subdirs(target)
+        if not summary_path.is_file() and not seed_dirs:
+            return None
+
+        saved_cfg: Optional[Dict[str, Any]] = None
+        use_mock: Optional[bool] = None
+        planned_seeds: List[int] = []
+        records_by_seed: Dict[int, Dict[str, Any]] = {}
+
+        if summary_path.is_file():
+            raw_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+            if isinstance(raw_sum.get("config"), dict):
+                saved_cfg = raw_sum["config"]
+            if raw_sum.get("use_mock_llm") is not None:
+                use_mock = bool(raw_sum["use_mock_llm"])
+            if isinstance(raw_sum.get("planned_seeds"), list):
+                planned_seeds = [int(s) for s in raw_sum["planned_seeds"]]
+            for rec in raw_sum.get("runs", []) or []:
+                if isinstance(rec, dict) and "seed" in rec:
+                    records_by_seed[int(rec["seed"])] = rec
+
+        for s_val, s_dir in seed_dirs:
+            if s_val not in planned_seeds:
+                planned_seeds.append(s_val)
+            if saved_cfg is None or use_mock is None:
+                art_path = resolve_resume_artifact_path(s_dir)
+                art_raw = json.loads(art_path.read_text(encoding="utf-8"))
+                if saved_cfg is None and isinstance(art_raw.get("config"), dict):
+                    saved_cfg = art_raw["config"]
+                if use_mock is None and art_raw.get("use_mock_llm") is not None:
+                    use_mock = bool(art_raw["use_mock_llm"])
+
+        if use_mock is None and saved_cfg is not None:
+            use_mock = saved_cfg.get("benchmark", {}).get("backend") == "mock"
+
+        return _InspectedResumeTarget(
+            source_path=target,
+            is_multi_seed=True,
+            saved_config_dict=saved_cfg,
+            saved_use_mock_llm=use_mock,
+            saved_planned_seeds=planned_seeds or None,
+            existing_records_by_seed=records_by_seed,
+        )
+
+    return None
+
+
+def _try_load_completed_terminal_seed(
+    seed_source_dir: Path,
+    seed_out_dir: Path,
+    run_exp_cfg: ExperimentConfig,
+    existing_rec: Optional[Dict[str, Any]],
+) -> Optional[Tuple[SearchResult, float]]:
+    """If `seed_source_dir` already has a completed `search_result.json` that satisfies a
+    terminal stop condition under `run_exp_cfg.pso`, validate compatibility and return
+    `(SearchResult, elapsed_sec)` without re-entering the optimizer loop."""
+    ckpt_path = seed_source_dir / CHECKPOINT_FILENAME
+    res_path = seed_source_dir / RESULT_FILENAME
+    if not res_path.is_file():
+        return None
+
+    if ckpt_path.is_file():
+        ckpt_raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        if ckpt_raw.get("status") == "in_progress":
+            return None
+
+    res_raw = json.loads(res_path.read_text(encoding="utf-8"))
+    saved_cfg = res_raw.get("config") or {}
+    saved_dataset = (saved_cfg.get("benchmark") or {}).get("dataset")
+    if saved_dataset and saved_dataset != run_exp_cfg.benchmark.dataset:
+        raise ValueError(
+            f"Cannot resume seed directory '{seed_source_dir}': saved dataset is "
+            f"'{saved_dataset}', but current config specifies '{run_exp_cfg.benchmark.dataset}'."
+        )
+    saved_proxy = (saved_cfg.get("proxy") or {}).get("proxy_name")
+    if (
+        saved_proxy
+        and str(saved_proxy).strip().lower()
+        != run_exp_cfg.proxy.proxy_name.strip().lower()
+    ):
+        raise ValueError(
+            f"Cannot resume seed directory '{seed_source_dir}': saved proxy is "
+            f"'{saved_proxy}', but current config specifies '{run_exp_cfg.proxy.proxy_name}'."
+        )
+
+    prev_result = SearchResult.from_dict(res_raw["result"])
+    terminal_reason = check_terminal_stop_reason(
+        completed_iterations=prev_result.total_iterations_run,
+        active_iteration=None,
+        num_unique_queries=prev_result.total_unique_true_queries,
+        history=prev_result.history,
+        pso_cfg=run_exp_cfg.pso,
+        previous_stop_reason=prev_result.stop_reason,
+    )
+    if terminal_reason is None:
+        return None
+
+    if seed_source_dir.resolve() != seed_out_dir.resolve():
+        seed_out_dir.mkdir(parents=True, exist_ok=True)
+        for fname in (RESULT_FILENAME, CHECKPOINT_FILENAME, TRACES_FILENAME):
+            src_f = seed_source_dir / fname
+            if src_f.is_file():
+                shutil.copyfile(src_f, seed_out_dir / fname)
+
+    if existing_rec is not None and "elapsed_sec" in existing_rec:
+        elapsed_sec = float(existing_rec["elapsed_sec"])
+    else:
+        elapsed_sec = round(sum(h.elapsed_sec for h in prev_result.history), 3)
+
+    return prev_result, elapsed_sec
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -280,55 +535,249 @@ def main(argv: list[str] | None = None) -> int:
     )
     logger = logging.getLogger("llm_pso_nas")
     args = parse_args(argv)
+    explicit_keys = parse_explicit_arg_keys(argv)
 
-    if args.seeds and args.num_runs != 1:
+    # Resolve resume mode & inspect existing logs (if any)
+    resume_active = False
+    inspected_resume: Optional[_InspectedResumeTarget] = None
+
+    if args.resume is not None:
+        if args.resume == "auto":
+            candidate_path = Path(args.output_dir)
+        else:
+            candidate_path = Path(args.resume)
+            if "output_dir" not in explicit_keys:
+                if candidate_path.is_file():
+                    args.output_dir = str(candidate_path.parent)
+                else:
+                    args.output_dir = str(candidate_path)
+
+        inspected_resume = _inspect_resume_target(candidate_path)
+        if inspected_resume is None:
+            raise FileNotFoundError(
+                f"Cannot resume from '{candidate_path}': no '{CHECKPOINT_FILENAME}', "
+                f"'{RESULT_FILENAME}', 'multi_seed_summary.json', or 'seed_*' logs found."
+            )
+        resume_active = True
+    elif args.resume_if_exists:
+        candidate_path = Path(args.output_dir)
+        inspected_resume = _inspect_resume_target(candidate_path)
+        if inspected_resume is not None:
+            resume_active = True
+        else:
+            logger.info(
+                "`--resume-if-exists`: no existing logs found in '%s'; starting fresh search.",
+                candidate_path,
+            )
+
+    saved_exp_cfg = (
+        ExperimentConfig.from_dict(inspected_resume.saved_config_dict)
+        if (inspected_resume is not None and inspected_resume.saved_config_dict is not None)
+        else None
+    )
+
+    if args.seeds and "num_runs" in explicit_keys and args.num_runs != 1:
         logger.warning("Both `--seeds` and `--num-runs` were provided; using explicit `--seeds`.")
-    seeds = resolve_seed_list(
-        base_seed=args.seed,
-        num_runs=args.num_runs,
-        seed_tokens=args.seeds,
-    )
 
-    thinking_flag: bool | None = False if args.no_thinking else None
-    effort_val: str | None = None if args.reasoning_effort == "none" else args.reasoning_effort
-    llm_cfg = LLMConfig(
-        model=args.model,
-        api_base=args.api_base,
-        api_key=args.api_key,
-        reasoning_effort=effort_val,
-        thinking=thinking_flag,
-        api_mode=args.api_mode,
-        max_completion_tokens=args.max_tokens,
-        temperature=args.temperature,
-    )
+    user_specified_seeds = any(k in explicit_keys for k in ("seeds", "num_runs", "seed"))
+    if resume_active and not user_specified_seeds and inspected_resume is not None:
+        if inspected_resume.is_multi_seed and inspected_resume.saved_planned_seeds:
+            seeds = list(inspected_resume.saved_planned_seeds)
+        elif saved_exp_cfg is not None:
+            seeds = [saved_exp_cfg.pso.seed]
+        else:
+            seeds = resolve_seed_list(args.seed, args.num_runs, args.seeds)
+    else:
+        seeds = resolve_seed_list(
+            base_seed=args.seed,
+            num_runs=args.num_runs,
+            seed_tokens=args.seeds,
+        )
 
-    proxy_cfg = ProxyConfig(
-        proxy_name=args.proxy,
-        mixup_gamma=args.zen_gamma,
-        batch_size=args.zen_batch_size,
-        repeat=args.zen_repeat,
-        device=args.device,
-    )
+    # Determine whether MockLLMClient should be used
+    if "mock" in explicit_keys:
+        use_mock_llm = bool(args.mock)
+    elif (
+        resume_active
+        and inspected_resume is not None
+        and inspected_resume.saved_use_mock_llm is not None
+        and not any(k in explicit_keys for k in ("model", "api_key", "api_base"))
+    ):
+        use_mock_llm = bool(inspected_resume.saved_use_mock_llm)
+    else:
+        use_mock_llm = bool(args.mock)
 
-    bench_backend = "mock" if args.mock else args.benchmark_backend
-    bench_cfg = BenchmarkConfig(
-        backend=bench_backend,
-        benchmark_path=args.benchmark_path or BenchmarkConfig().benchmark_path,
-        dataset=args.dataset,
-    )
+    if saved_exp_cfg is not None:
+        model_val = args.model if "model" in explicit_keys else saved_exp_cfg.llm.model
+        if "api_key" in explicit_keys:
+            api_key_val = args.api_key
+        elif "model" in explicit_keys:
+            api_key_val = resolve_llm_api_key(model=model_val)
+        else:
+            api_key_val = saved_exp_cfg.llm.api_key
 
-    base_pso_cfg = PSOConfig(
-        num_particles=args.num_particles,
-        llm_batch_size=args.llm_batch_size,
-        max_iters=args.max_iters,
-        enable_early_stopping=not args.no_early_stop,
-        warmup_iters=args.warmup_iters,
-        early_stop_patience=args.patience,
-        max_true_queries=args.max_true_queries,
-        gbest_update_mode=args.gbest_update_mode,
-        seed=seeds[0],
-        output_dir=args.output_dir,
-    )
+        if "no_thinking" in explicit_keys:
+            thinking_flag: bool | None = False if args.no_thinking else None
+        else:
+            thinking_flag = saved_exp_cfg.llm.thinking
+
+        if "reasoning_effort" in explicit_keys:
+            effort_val: str | None = (
+                None if args.reasoning_effort == "none" else args.reasoning_effort
+            )
+        else:
+            effort_val = saved_exp_cfg.llm.reasoning_effort
+
+        llm_cfg = dataclasses.replace(
+            saved_exp_cfg.llm,
+            model=model_val,
+            api_base=args.api_base if "api_base" in explicit_keys else saved_exp_cfg.llm.api_base,
+            api_key=api_key_val,
+            reasoning_effort=effort_val,
+            thinking=thinking_flag,
+            api_mode=args.api_mode if "api_mode" in explicit_keys else saved_exp_cfg.llm.api_mode,
+            max_completion_tokens=(
+                args.max_tokens
+                if "max_tokens" in explicit_keys
+                else saved_exp_cfg.llm.max_completion_tokens
+            ),
+            temperature=(
+                args.temperature
+                if "temperature" in explicit_keys
+                else saved_exp_cfg.llm.temperature
+            ),
+        )
+
+        proxy_cfg = dataclasses.replace(
+            saved_exp_cfg.proxy,
+            proxy_name=args.proxy if "proxy" in explicit_keys else saved_exp_cfg.proxy.proxy_name,
+            mixup_gamma=(
+                args.zen_gamma
+                if "zen_gamma" in explicit_keys
+                else saved_exp_cfg.proxy.mixup_gamma
+            ),
+            batch_size=(
+                args.zen_batch_size
+                if "zen_batch_size" in explicit_keys
+                else saved_exp_cfg.proxy.batch_size
+            ),
+            repeat=(
+                args.zen_repeat
+                if "zen_repeat" in explicit_keys
+                else saved_exp_cfg.proxy.repeat
+            ),
+            device=args.device if "device" in explicit_keys else saved_exp_cfg.proxy.device,
+        )
+
+        if "mock" in explicit_keys and args.mock:
+            bench_backend = "mock"
+        elif "benchmark_backend" in explicit_keys:
+            bench_backend = args.benchmark_backend
+        else:
+            bench_backend = saved_exp_cfg.benchmark.backend
+
+        bench_path = (
+            args.benchmark_path
+            if "benchmark_path" in explicit_keys
+            else (saved_exp_cfg.benchmark.benchmark_path or BenchmarkConfig().benchmark_path)
+        )
+        bench_cfg = dataclasses.replace(
+            saved_exp_cfg.benchmark,
+            backend=bench_backend,
+            benchmark_path=bench_path,
+            dataset=(
+                args.dataset
+                if "dataset" in explicit_keys
+                else saved_exp_cfg.benchmark.dataset
+            ),
+        )
+
+        base_pso_cfg = dataclasses.replace(
+            saved_exp_cfg.pso,
+            num_particles=(
+                args.num_particles
+                if "num_particles" in explicit_keys
+                else saved_exp_cfg.pso.num_particles
+            ),
+            llm_batch_size=(
+                args.llm_batch_size
+                if "llm_batch_size" in explicit_keys
+                else saved_exp_cfg.pso.llm_batch_size
+            ),
+            max_iters=(
+                args.max_iters
+                if "max_iters" in explicit_keys
+                else saved_exp_cfg.pso.max_iters
+            ),
+            enable_early_stopping=(
+                (not args.no_early_stop)
+                if "no_early_stop" in explicit_keys
+                else saved_exp_cfg.pso.enable_early_stopping
+            ),
+            warmup_iters=(
+                args.warmup_iters
+                if "warmup_iters" in explicit_keys
+                else saved_exp_cfg.pso.warmup_iters
+            ),
+            early_stop_patience=(
+                args.patience
+                if "patience" in explicit_keys
+                else saved_exp_cfg.pso.early_stop_patience
+            ),
+            max_true_queries=(
+                args.max_true_queries
+                if "max_true_queries" in explicit_keys
+                else saved_exp_cfg.pso.max_true_queries
+            ),
+            gbest_update_mode=(
+                args.gbest_update_mode
+                if "gbest_update_mode" in explicit_keys
+                else saved_exp_cfg.pso.gbest_update_mode
+            ),
+            seed=seeds[0],
+            output_dir=args.output_dir,
+        )
+    else:
+        thinking_flag = False if args.no_thinking else None
+        effort_val = None if args.reasoning_effort == "none" else args.reasoning_effort
+        llm_cfg = LLMConfig(
+            model=args.model,
+            api_base=args.api_base,
+            api_key=args.api_key,
+            reasoning_effort=effort_val,
+            thinking=thinking_flag,
+            api_mode=args.api_mode,
+            max_completion_tokens=args.max_tokens,
+            temperature=args.temperature,
+        )
+
+        proxy_cfg = ProxyConfig(
+            proxy_name=args.proxy,
+            mixup_gamma=args.zen_gamma,
+            batch_size=args.zen_batch_size,
+            repeat=args.zen_repeat,
+            device=args.device,
+        )
+
+        bench_backend = "mock" if use_mock_llm else args.benchmark_backend
+        bench_cfg = BenchmarkConfig(
+            backend=bench_backend,
+            benchmark_path=args.benchmark_path or BenchmarkConfig().benchmark_path,
+            dataset=args.dataset,
+        )
+
+        base_pso_cfg = PSOConfig(
+            num_particles=args.num_particles,
+            llm_batch_size=args.llm_batch_size,
+            max_iters=args.max_iters,
+            enable_early_stopping=not args.no_early_stop,
+            warmup_iters=args.warmup_iters,
+            early_stop_patience=args.patience,
+            max_true_queries=args.max_true_queries,
+            gbest_update_mode=args.gbest_update_mode,
+            seed=seeds[0],
+            output_dir=args.output_dir,
+        )
 
     base_exp_cfg = ExperimentConfig(
         llm=llm_cfg,
@@ -355,16 +804,27 @@ def main(argv: list[str] | None = None) -> int:
 
     benchmark_evaluator = build_benchmark_evaluator(base_exp_cfg.benchmark)
 
+    use_multi_seed_layout = len(seeds) > 1 or (
+        resume_active and inspected_resume is not None and inspected_resume.is_multi_seed
+    )
+
     # Single-seed path (preserves flat `<output_dir>/search_result.json` layout)
-    if len(seeds) == 1:
-        llm_client = build_llm_client(base_exp_cfg.llm, use_mock=args.mock, seed=seeds[0])
+    if not use_multi_seed_layout:
+        llm_client = build_llm_client(
+            base_exp_cfg.llm, use_mock=use_mock_llm, seed=seeds[0]
+        )
         optimizer = LLMPSONASOptimizer(
             cfg=base_exp_cfg,
             proxy_evaluator=proxy_evaluator,
             benchmark_evaluator=benchmark_evaluator,
             llm_client=llm_client,
         )
-        result = optimizer.run()
+        if resume_active and inspected_resume is not None:
+            result = optimizer.run(
+                resume=True, resume_from=inspected_resume.source_path
+            )
+        else:
+            result = optimizer.run(resume=False)
 
         print("\n" + "=" * 72)
         print("LLM-PSO-NAS Search Completed")
@@ -386,13 +846,38 @@ def main(argv: list[str] | None = None) -> int:
     root_out_dir = Path(args.output_dir)
     root_out_dir.mkdir(parents=True, exist_ok=True)
     summary_path = root_out_dir / "multi_seed_summary.json"
+    resume_multi_root = (
+        inspected_resume.source_path
+        if (
+            resume_active
+            and inspected_resume is not None
+            and inspected_resume.is_multi_seed
+        )
+        else None
+    )
+    existing_records_by_seed = (
+        dict(inspected_resume.existing_records_by_seed)
+        if inspected_resume is not None
+        else {}
+    )
 
     shared_llm_client = (
         None
-        if args.mock
+        if use_mock_llm
         else build_llm_client(base_exp_cfg.llm, use_mock=False, seed=seeds[0])
     )
     run_records: List[Dict[str, Any]] = []
+
+    # Persist initial multi-seed plan metadata upfront so even a Run-1 interruption is resumable
+    if not summary_path.is_file():
+        init_summary = build_multi_seed_summary_payload(
+            base_cfg=base_exp_cfg,
+            proxy_display_name=proxy_evaluator.name,
+            planned_seeds=seeds,
+            run_records=[],
+            use_mock_llm=use_mock_llm,
+        )
+        _atomic_write_json(summary_path, init_summary)
 
     for run_idx, run_seed in enumerate(seeds, start=1):
         benchmark_evaluator.reset_query_archive()
@@ -406,29 +891,79 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=str(seed_out_dir),
         )
         run_exp_cfg = dataclasses.replace(base_exp_cfg, pso=run_pso_cfg)
-        run_llm_client = (
-            build_llm_client(run_exp_cfg.llm, use_mock=True, seed=run_seed)
-            if args.mock
-            else shared_llm_client
-        )
-        assert run_llm_client is not None
 
-        logger.info(
-            "========== [Run %d/%d | seed=%d] Output -> %s ==========",
-            run_idx,
-            len(seeds),
-            run_seed,
-            seed_out_dir,
-        )
-        t0 = time.monotonic()
-        optimizer = LLMPSONASOptimizer(
-            cfg=run_exp_cfg,
-            proxy_evaluator=proxy_evaluator,
-            benchmark_evaluator=benchmark_evaluator,
-            llm_client=run_llm_client,
-        )
-        result = optimizer.run()
-        run_elapsed = round(time.monotonic() - t0, 3)
+        seed_resume_dir: Optional[Path] = None
+        if resume_active:
+            if resume_multi_root is not None and has_resumable_artifact(
+                resume_multi_root / f"seed_{run_seed}"
+            ):
+                seed_resume_dir = resume_multi_root / f"seed_{run_seed}"
+            elif has_resumable_artifact(seed_out_dir):
+                seed_resume_dir = seed_out_dir
+
+        if seed_resume_dir is not None:
+            completed_pair = _try_load_completed_terminal_seed(
+                seed_source_dir=seed_resume_dir,
+                seed_out_dir=seed_out_dir,
+                run_exp_cfg=run_exp_cfg,
+                existing_rec=existing_records_by_seed.get(run_seed),
+            )
+            if completed_pair is not None:
+                result, run_elapsed = completed_pair
+                logger.info(
+                    "========== [Run %d/%d | seed=%d] Already completed (%s) | val=%.2f%% | test=%.2f%% ==========",
+                    run_idx,
+                    len(seeds),
+                    run_seed,
+                    result.stop_reason,
+                    result.best_val_acc,
+                    result.final_test_acc,
+                )
+            else:
+                run_llm_client = (
+                    build_llm_client(run_exp_cfg.llm, use_mock=True, seed=run_seed)
+                    if use_mock_llm
+                    else shared_llm_client
+                )
+                assert run_llm_client is not None
+                logger.info(
+                    "========== [Run %d/%d | seed=%d] Resuming -> %s ==========",
+                    run_idx,
+                    len(seeds),
+                    run_seed,
+                    seed_out_dir,
+                )
+                optimizer = LLMPSONASOptimizer(
+                    cfg=run_exp_cfg,
+                    proxy_evaluator=proxy_evaluator,
+                    benchmark_evaluator=benchmark_evaluator,
+                    llm_client=run_llm_client,
+                )
+                result = optimizer.run(resume=True, resume_from=seed_resume_dir)
+                run_elapsed = round(optimizer.cumulative_elapsed_sec, 3)
+        else:
+            run_llm_client = (
+                build_llm_client(run_exp_cfg.llm, use_mock=True, seed=run_seed)
+                if use_mock_llm
+                else shared_llm_client
+            )
+            assert run_llm_client is not None
+            logger.info(
+                "========== [Run %d/%d | seed=%d] Output -> %s ==========",
+                run_idx,
+                len(seeds),
+                run_seed,
+                seed_out_dir,
+            )
+            t0 = time.monotonic()
+            optimizer = LLMPSONASOptimizer(
+                cfg=run_exp_cfg,
+                proxy_evaluator=proxy_evaluator,
+                benchmark_evaluator=benchmark_evaluator,
+                llm_client=run_llm_client,
+            )
+            result = optimizer.run(resume=False)
+            run_elapsed = round(time.monotonic() - t0, 3)
 
         run_records.append(
             {
@@ -451,17 +986,16 @@ def main(argv: list[str] | None = None) -> int:
             proxy_display_name=proxy_evaluator.name,
             planned_seeds=seeds,
             run_records=run_records,
+            use_mock_llm=use_mock_llm,
         )
-        summary_path.write_text(
-            json.dumps(summary_payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _atomic_write_json(summary_path, summary_payload)
 
     final_summary = build_multi_seed_summary_payload(
         base_cfg=base_exp_cfg,
         proxy_display_name=proxy_evaluator.name,
         planned_seeds=seeds,
         run_records=run_records,
+        use_mock_llm=use_mock_llm,
     )
     stats = final_summary["statistics"]
     best_val_run = final_summary["best_run_by_val"]

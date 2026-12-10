@@ -47,7 +47,7 @@ export DEEPSEEK_API_KEY="your-api-key"   # 也兼容 OPENAI_API_KEY / LLM_API_KE
 python main.py \
   --model "deepseek-v4.1-flash" \
   --api-base "https://token0001.com/v1" \
-  --reasoning-effort low \
+  --reasoning-effort None \
   --benchmark-path ~/nas/NAS-Bench-201-v1_1-096897.acc_cache.pkl \
   --dataset cifar10 \
   --proxy zenscore \
@@ -61,10 +61,26 @@ python main.py \
   --output-dir outputs/cifar10_baseline
 ```
 > - `--num-runs N`（或 `--seeds 42,43,44` / `--seeds 42-46`）：单进程连续执行多个随机种子实验（复用 `.acc_cache.pkl` 与确定性 `Zen-Score` 缓存，同时严格隔离每个 seed 的真实查询归档），每个种子保存在 `<output-dir>/seed_<seed>/`，并在 `<output-dir>/multi_seed_summary.json` 中实时汇总各次实验的 `Mean ± Std` 与最佳结果。
+> - `--resume [PATH]` / `--resume-if-exists`：支持基于之前的日志进行断点续搜（详见下节）。
 > - `--no-thinking`（或 `--reasoning-effort none`）：对 `deepseek-v4.1-flash` 显式发送 `thinking={"type": "disabled"}` 关闭思考链。
 > - `--benchmark-path` 支持直接传入 `.acc_cache.pkl`（推荐，毫秒级加载且自动将 `[0, 1]` 精度转换为百分比 `%`）、原始 `.pth` 文件、NATS-Bench 目录或预导出的 `.json` 查找表。
 
-### 4. 拓展新的代理评估指标
+### 4. 断点续搜（Resume）与实时落盘机制
+
+搜索过程中，优化器会在**种群初始化完成后、每个 LLM mini-batch 完成后以及每轮迭代结束后**原子更新 `<output-dir>/checkpoint.json`，并将每次 LLM 交互实时流式追加到 `<output-dir>/llm_traces.jsonl`。同时兼容从旧版已完成的 `search_result.json` 加载状态继续增加轮数：
+
+```bash
+# 1) 单次或多随机种子实验中途断网/中断后，原地无缝恢复（自动继承原实验配置，在多 seed 模式下自动跳过已完成的 seed 并从中断的 mini-batch 继续）：
+python main.py --resume outputs/cifar10_baseline
+
+# 2) 基于已跑完的日志调大最大轮数或早停耐心值继续搜索（也可通过 --output-dir 输出到新目录而不覆盖原目录）：
+python main.py --resume outputs/cifar10_run1 --max-iters 30 --patience 6
+
+# 3) 集群/脚本无人值守模式（若目录已有日志则自动恢复，否则从头开始新搜索）：
+python main.py ... --output-dir outputs/cifar10_baseline --resume-if-exists
+```
+
+### 5. 拓展新的代理评估指标
 
 只需继承 `BaseProxyEvaluator` 并注册：
 

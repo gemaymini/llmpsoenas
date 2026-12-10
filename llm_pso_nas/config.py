@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
-from typing import Literal, Optional
+from dataclasses import dataclass, field, fields
+from typing import Any, Dict, Literal, Optional
 
 
 DATASET_NUM_CLASSES = {
@@ -86,7 +86,7 @@ class LLMConfig:
     api_base: str = "https://token0001.com/v1"
     api_key: Optional[str] = None
     # Thinking / reasoning effort setting ("low", "medium", "high", "minimal", or None/"none" to disable)
-    reasoning_effort: Optional[str] = "low"
+    reasoning_effort: Optional[str] = "None"
     # Explicit DeepSeek V4 thinking toggle:
     #   None  -> auto (enabled if reasoning_effort is set, disabled if reasoning_effort is None/"none")
     #   True  -> send `thinking: {"type": "enabled"}`
@@ -103,8 +103,16 @@ class LLMConfig:
     temperature: Optional[float] = None
 
     def __post_init__(self) -> None:
-        if self.api_key is None:
+        if self.api_key in (None, "", "***REDACTED***"):
             self.api_key = resolve_llm_api_key(model=self.model)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "LLMConfig":
+        valid_keys = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid_keys}
+        if filtered.get("api_key") in ("", "***REDACTED***"):
+            filtered["api_key"] = None
+        return cls(**filtered)
 
 
 @dataclass
@@ -127,6 +135,11 @@ class ProxyConfig:
     # Fallback score assigned to disconnected architectures (where output is constant 0)
     disconnected_score: float = -1e9
 
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ProxyConfig":
+        valid_keys = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in valid_keys})
+
 
 @dataclass
 class BenchmarkConfig:
@@ -145,13 +158,18 @@ class BenchmarkConfig:
     # True  -> sample random seed during validation queries (noisy oracle)
     random_seed_during_search: bool = False
 
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "BenchmarkConfig":
+        valid_keys = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in valid_keys})
+
 
 @dataclass
 class PSOConfig:
     """Configuration for the LLM-assisted PSO algorithm."""
 
-    num_particles: int = 20
-    llm_batch_size: int = 5
+    num_particles: int = 16
+    llm_batch_size: int = 4
     max_iters: int = 15
     # Early stopping with k-round warmup (first warmup_iters rounds are excluded from patience counting)
     enable_early_stopping: bool = True
@@ -167,6 +185,11 @@ class PSOConfig:
     avoid_disconnected: bool = False
     seed: int = 42
     output_dir: str = "outputs"
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PSOConfig":
+        valid_keys = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in valid_keys})
 
 
 @dataclass
@@ -187,3 +210,12 @@ class ExperimentConfig:
         if self.proxy.resolution is not None:
             return self.proxy.resolution
         return DATASET_DEFAULT_RESOLUTION[self.benchmark.dataset]
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ExperimentConfig":
+        return cls(
+            llm=LLMConfig.from_dict(data.get("llm", {})),
+            proxy=ProxyConfig.from_dict(data.get("proxy", {})),
+            benchmark=BenchmarkConfig.from_dict(data.get("benchmark", {})),
+            pso=PSOConfig.from_dict(data.get("pso", {})),
+        )

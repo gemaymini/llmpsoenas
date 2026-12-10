@@ -750,10 +750,399 @@ class TestMultiSeedRunner(unittest.TestCase):
                 multi_102["result"]["total_unique_true_queries"],
                 standalone_102["result"]["total_unique_true_queries"],
             )
+            # Verifystandalone match
             self.assertEqual(
                 multi_102["queried_val_archive"],
                 standalone_102["queried_val_archive"],
             )
+
+
+class FaultInjectedMockLLMClient(MockLLMClient):
+    """MockLLMClient wrapper that raises RuntimeError on a specific 1-based call index."""
+
+    def __init__(self, seed: int = 42, fail_on_call: int | None = None) -> None:
+        super().__init__(seed=seed)
+        self.fail_on_call = fail_on_call
+        self.call_count = 0
+
+    def generate(self, user_prompt: str, system_prompt=None) -> LLMResponse:
+        self.call_count += 1
+        if self.fail_on_call is not None and self.call_count == self.fail_on_call:
+            raise RuntimeError(f"Simulated network failure on LLM call #{self.call_count}")
+        return super().generate(user_prompt=user_prompt, system_prompt=system_prompt)
+
+
+class TestSearchResume(unittest.TestCase):
+    @staticmethod
+    def _strip_elapsed(result_dict: dict) -> dict:
+        cleaned = json.loads(json.dumps(result_dict))
+        for item in cleaned.get("history", []):
+            item.pop("elapsed_sec", None)
+        return cleaned
+
+    def test_mid_iteration_crash_recovery_exact_equivalence(self) -> None:
+        for gbest_mode in ("per_batch", "per_iteration"):
+            with self.subTest(gbest_update_mode=gbest_mode), tempfile.TemporaryDirectory() as tmpdir:
+                base_dir = Path(tmpdir) / "baseline"
+                crash_dir = Path(tmpdir) / "crashed_and_resumed"
+
+                def make_cfg(out_dir: Path) -> ExperimentConfig:
+                    return ExperimentConfig(
+                        proxy=ProxyConfig(proxy_name="param_count"),
+                        benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
+                        pso=PSOConfig(
+                            num_particles=6,
+                            llm_batch_size=2,  # 3 mini-batches per iteration
+                            max_iters=4,  # 12 total LLM calls
+                            warmup_iters=2,
+                            early_stop_patience=5,
+                            gbest_update_mode=gbest_mode,  # type: ignore[arg-type]
+                            seed=2026,
+                            output_dir=str(out_dir),
+                        ),
+                    )
+
+                # 1. Uninterrupted baseline run
+                base_opt = LLMPSONASOptimizer(
+                    cfg=make_cfg(base_dir),
+                    proxy_evaluator=build_proxy_evaluator("param_count"),
+                    benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
+                    llm_client=FaultInjectedMockLLMClient(seed=2026, fail_on_call=None),
+                )
+                base_res = base_opt.run()
+
+                # 2. Crash on call #5 -> Iteration 2, Batch 1 (after Iter 1 [3 calls] + Iter 2 Batch 0 [1 call])
+                crashing_llm = FaultInjectedMockLLMClient(seed=2026, fail_on_call=5)
+                crash_opt = LLMPSONASOptimizer(
+                    cfg=make_cfg(crash_dir),
+                    proxy_evaluator=build_proxy_evaluator("param_count"),
+                    benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
+                    llm_client=crashing_llm,
+                )
+                with self.assertRaises(RuntimeError):
+                    crash_opt.run()
+
+                ckpt_path = crash_dir / "checkpoint.json"
+                trace_path = crash_dir / "llm_traces.jsonl"
+                self.assertTrue(ckpt_path.is_file())
+                self.assertFalse((crash_dir / "search_result.json").is_file())
+                ckpt_raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                self.assertEqual(ckpt_raw["status"], "in_progress")
+                self.assertEqual(ckpt_raw["completed_iterations"], 1)
+                self.assertEqual(ckpt_raw["active_iteration"], 2)
+                self.assertEqual(ckpt_raw["iter_state"]["next_batch_idx"], 1)
+                # 4 successful LLM calls must already be flushed to llm_traces.jsonl
+                self.assertEqual(len(trace_path.read_text(encoding="utf-8").splitlines()), 4)
+
+                # 3. Resume from checkpoint in a brand-new optimizer instance
+                resumed_llm = FaultInjectedMockLLMClient(seed=99999, fail_on_call=None)
+                resumed_bench = MockNASBench201Evaluator(dataset="cifar10")
+                resumed_opt = LLMPSONASOptimizer(
+                    cfg=make_cfg(crash_dir),
+                    proxy_evaluator=build_proxy_evaluator("param_count"),
+                    benchmark_evaluator=resumed_bench,
+                    llm_client=resumed_llm,
+                )
+                resumed_res = resumed_opt.run(resume=True)
+
+                # Only the remaining 8 calls (12 - 4) should have been executed
+                self.assertEqual(resumed_llm.call_count, 8)
+                self.assertEqual(len(trace_path.read_text(encoding="utf-8").splitlines()), 12)
+                self.assertEqual(
+                    self._strip_elapsed(resumed_res.to_dict()),
+                    self._strip_elapsed(base_res.to_dict()),
+                )
+                self.assertEqual(
+                    resumed_bench.queried_val_archive,
+                    base_opt.benchmark.queried_val_archive,
+                )
+                final_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                self.assertEqual(final_ckpt["status"], "completed")
+
+    def test_resume_from_legacy_search_result_and_extend_iters_or_patience(self) -> None:
+        import contextlib
+        from main import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            legacy_dir = Path(tmpdir) / "legacy_c100"
+            extended_dir = Path(tmpdir) / "extended_c100"
+
+            # Run 2 iterations on cifar100, then delete checkpoint.json to simulate pre-existing logs
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc1 = cli_main(
+                    [
+                        "--mock",
+                        "--proxy",
+                        "param_count",
+                        "--dataset",
+                        "cifar100",
+                        "--num-particles",
+                        "4",
+                        "--llm-batch-size",
+                        "2",
+                        "--max-iters",
+                        "2",
+                        "--no-early-stop",
+                        "--seed",
+                        "55",
+                        "--output-dir",
+                        str(legacy_dir),
+                    ]
+                )
+            self.assertEqual(rc1, 0)
+            (legacy_dir / "checkpoint.json").unlink()
+            self.assertFalse((legacy_dir / "checkpoint.json").exists())
+            self.assertEqual(
+                len((legacy_dir / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()),
+                4,
+            )
+
+            # Resume from legacy_dir (only search_result.json + llm_traces.jsonl) to max_iters=5
+            # without repeating --dataset, --proxy, --num-particles, or --seed
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc2 = cli_main(
+                    [
+                        "--resume",
+                        str(legacy_dir),
+                        "--max-iters",
+                        "5",
+                        "--output-dir",
+                        str(extended_dir),
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+
+            ext_payload = json.loads(
+                (extended_dir / "search_result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(ext_payload["config"]["benchmark"]["dataset"], "cifar100")
+            self.assertEqual(ext_payload["config"]["pso"]["seed"], 55)
+            self.assertEqual(ext_payload["result"]["total_iterations_run"], 5)
+            self.assertEqual(
+                [h["iteration"] for h in ext_payload["result"]["history"]],
+                [1, 2, 3, 4, 5],
+            )
+            # 4 original traces + 3*2 new traces = 10 lines
+            self.assertEqual(
+                len((extended_dir / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()),
+                10,
+            )
+            # Original directory remained untouched at 2 iterations
+            orig_payload = json.loads(
+                (legacy_dir / "search_result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(orig_payload["result"]["total_iterations_run"], 2)
+
+            # Early-stopped run: resuming with same patience executes 0 extra iterations;
+            # resuming with larger patience continues cleanly
+            es_dir = Path(tmpdir) / "early_stop_resume"
+            es_cfg = ExperimentConfig(
+                benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
+                pso=PSOConfig(
+                    num_particles=4,
+                    llm_batch_size=4,
+                    max_iters=20,
+                    enable_early_stopping=True,
+                    warmup_iters=2,
+                    early_stop_patience=2,
+                    seed=77,
+                    output_dir=str(es_dir),
+                ),
+            )
+            llm_es = ScriptedDuplicateLLM()
+            opt_es = LLMPSONASOptimizer(
+                cfg=es_cfg,
+                proxy_evaluator=FlatProxyEvaluator(),
+                benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
+                llm_client=llm_es,
+            )
+            res_es1 = opt_es.run()
+            self.assertEqual(res_es1.total_iterations_run, 4)  # 2 warmup + 2 patience
+
+            # Resume with identical config -> 0 new LLM calls
+            llm_noop = ScriptedDuplicateLLM()
+            opt_noop = LLMPSONASOptimizer(
+                cfg=es_cfg,
+                proxy_evaluator=FlatProxyEvaluator(),
+                benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
+                llm_client=llm_noop,
+            )
+            res_noop = opt_noop.run(resume=True)
+            self.assertEqual(len(llm_noop.prompts_seen), 0)
+            self.assertEqual(res_noop.total_iterations_run, 4)
+
+            # Resume with increased patience=4 -> runs iterations 5 and 6 (2 LLM calls) then stops at 6
+            es_cfg_more = ExperimentConfig(
+                benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
+                pso=PSOConfig(
+                    num_particles=4,
+                    llm_batch_size=4,
+                    max_iters=20,
+                    enable_early_stopping=True,
+                    warmup_iters=2,
+                    early_stop_patience=4,
+                    seed=77,
+                    output_dir=str(es_dir),
+                ),
+            )
+            llm_more = ScriptedDuplicateLLM()
+            proxy_more = FlatProxyEvaluator()
+            proxy_more.calls = 10  # Ensure post-init candidates still score 10.0 < 100.0
+            opt_more = LLMPSONASOptimizer(
+                cfg=es_cfg_more,
+                proxy_evaluator=proxy_more,
+                benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
+                llm_client=llm_more,
+            )
+            res_more = opt_more.run(resume=True)
+            self.assertEqual(len(llm_more.prompts_seen), 2)
+            self.assertEqual(res_more.total_iterations_run, 6)
+
+    def test_multi_seed_cli_resume_after_mid_seed_crash_and_seed_expansion(self) -> None:
+        import contextlib
+        from main import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ref_dir = Path(tmpdir) / "multi_ref"
+            res_dir = Path(tmpdir) / "multi_resume"
+
+            base_cli_args = [
+                "--mock",
+                "--proxy",
+                "param_count",
+                "--num-particles",
+                "4",
+                "--llm-batch-size",
+                "2",
+                "--max-iters",
+                "3",
+                "--warmup-iters",
+                "1",
+                "--patience",
+                "2",
+                "--seeds",
+                "200-202",
+            ]
+
+            # Reference uninterrupted 3-seed run
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    cli_main(base_cli_args + ["--output-dir", str(ref_dir)]),
+                    0,
+                )
+
+            # Crash during Run 2 (seed=201), Iteration 2, Batch 1 -> overall 9th MockLLMClient.generate call
+            # (Seed 200 takes 3 iters * 2 batches = 6 calls; Seed 201 Iter 1 = 2 calls, Iter 2 Batch 0 = 1 call -> call #10 fails)
+            orig_generate = MockLLMClient.generate
+            call_counter = {"n": 0}
+
+            def flaky_generate(self_client, user_prompt: str, system_prompt=None):
+                call_counter["n"] += 1
+                if call_counter["n"] == 10:
+                    raise RuntimeError("Simulated mid-seed crash on call #10")
+                return orig_generate(self_client, user_prompt, system_prompt)
+
+            with patch.object(MockLLMClient, "generate", flaky_generate):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(RuntimeError):
+                        cli_main(base_cli_args + ["--output-dir", str(res_dir)])
+
+            self.assertTrue((res_dir / "seed_200" / "search_result.json").is_file())
+            self.assertTrue((res_dir / "seed_201" / "checkpoint.json").is_file())
+            self.assertFalse((res_dir / "seed_201" / "search_result.json").is_file())
+            self.assertFalse((res_dir / "seed_202").exists())
+
+            # Resume multi-seed run passing ONLY `--resume <dir>` (auto-restoring planned_seeds & config)
+            resumed_calls = {"n": 0}
+
+            def counting_generate(self_client, user_prompt: str, system_prompt=None):
+                resumed_calls["n"] += 1
+                return orig_generate(self_client, user_prompt, system_prompt)
+
+            with patch.object(MockLLMClient, "generate", counting_generate):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli_main(["--resume", str(res_dir)]), 0)
+
+            # Seed 200 must have taken 0 calls; Seed 201 remaining 3 calls + Seed 202 6 calls = 9 calls
+            ref_total_traces = sum(
+                len((ref_dir / f"seed_{s}" / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines())
+                for s in (200, 201, 202)
+            )
+            self.assertEqual(9 + resumed_calls["n"], ref_total_traces)
+
+            ref_sum = json.loads((ref_dir / "multi_seed_summary.json").read_text(encoding="utf-8"))
+            res_sum = json.loads((res_dir / "multi_seed_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(res_sum["completed_seeds"], [200, 201, 202])
+            for key in (
+                "val_acc_mean",
+                "val_acc_std",
+                "test_acc_mean",
+                "test_acc_std",
+                "unique_queries_mean",
+                "iterations_mean",
+            ):
+                self.assertEqual(res_sum["statistics"][key], ref_sum["statistics"][key])
+
+            # Expand seed range to 200-203 with --resume: seeds 200-202 skipped, only seed 203 runs
+            expand_calls = {"n": 0}
+
+            def counting_expand(self_client, user_prompt: str, system_prompt=None):
+                expand_calls["n"] += 1
+                return orig_generate(self_client, user_prompt, system_prompt)
+
+            with patch.object(MockLLMClient, "generate", counting_expand):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        cli_main(["--resume", str(res_dir), "--seeds", "200-203"]),
+                        0,
+                    )
+            seed_203_traces = len(
+                (res_dir / "seed_203" / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(expand_calls["n"], seed_203_traces)
+            exp_sum = json.loads((res_dir / "multi_seed_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(exp_sum["completed_seeds"], [200, 201, 202, 203])
+
+    def test_resume_validation_errors_and_resume_if_exists(self) -> None:
+        import contextlib
+        from main import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            empty_dir = Path(tmpdir) / "empty_run"
+            # Strict --resume on missing/empty dir must raise FileNotFoundError
+            with self.assertRaises(FileNotFoundError):
+                cli_main(["--mock", "--proxy", "param_count", "--output-dir", str(empty_dir), "--resume"])
+
+            # --resume-if-exists on missing dir starts fresh cleanly
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_fresh = cli_main(
+                    [
+                        "--mock",
+                        "--proxy",
+                        "param_count",
+                        "--num-particles",
+                        "4",
+                        "--llm-batch-size",
+                        "4",
+                        "--max-iters",
+                        "1",
+                        "--output-dir",
+                        str(empty_dir),
+                        "--resume-if-exists",
+                    ]
+                )
+            self.assertEqual(rc_fresh, 0)
+            self.assertTrue((empty_dir / "search_result.json").is_file())
+
+            # Dataset mismatch on resume must raise ValueError
+            with self.assertRaises(ValueError):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cli_main(["--resume", str(empty_dir), "--dataset", "cifar100"])
+
+            # Proxy mismatch on resume must raise ValueError
+            with self.assertRaises(ValueError):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cli_main(["--resume", str(empty_dir), "--proxy", "zenscore"])
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in current test interpreter")
