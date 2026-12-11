@@ -15,7 +15,9 @@
    - **认知（Cognitive）**：当前编码与 `pbest` 的逐边算子差异及代理/真实性能对比；
    - **社会（Social）**：当前编码与 `gbest` 的逐边算子差异及代理/真实性能对比；
    - 默认调用 `model="deepseek-v4.1-flash"`，`api_base="https://token0001.com/v1"`，开启低强度思考模式 `thinking={"type": "enabled"}` + `reasoning_effort="low"`（也可传 `--no-thinking` 切换为非思考极速模式）。
-4. **代理门控真实查询、去重变异与带 Warmup 的早停**：
+4. **代理归档去重、预算感知保底查询与带 Warmup 的早停**：
+   - 维护 `evaluated_proxy_archive` 对所有已计算过代理指标的编码去重随机变异，避免局部平台处对低分 1-hop 邻居重复空转并自动解锁 2-hop 跨谷变异；
+   - 默认总真实查询预算 `--max-true-queries 100`（`--budget 100`），每轮按剩余预算与剩余轮数动态计算参考值 `budget_per_iter`：若通过 `pbest` 代理门控的粒子数 `k < budget_per_iter`，自动对当轮未查询候选中代理指标排名前 `budget_per_iter - k` 的个体保底查询真实精度（若 `k > budget_per_iter` 则仍查询全部 `k` 个通过门控个体；早停时无需强行用完预算）；
    - 搜索过程仅查询验证集真实精度（严防测试集泄漏），搜索结束后对最佳验证集个体查询一次测试集真实精度作为最终结果；
    - 前 `k` 轮 `warmup` 不计入早停耐心轮数。
 

@@ -176,8 +176,12 @@ class PSOConfig:
     warmup_iters: int = 10
     early_stop_patience: int = 3
     early_stop_min_delta: float = 1e-6
-    # Optional budget cap on total true performance queries (None = unlimited within max_iters)
-    max_true_queries: Optional[int] = None
+    # Total budget of unique true performance queries across init + search (default: 100; None/<=0 = unlimited).
+    # Early stopping may terminate cleanly before exhausting this budget.
+    max_true_queries: Optional[int] = 100
+    # Optional explicit per-iteration reference query target; if None and max_true_queries is set,
+    # dynamically computed each iteration as ceil(remaining_budget / remaining_iters).
+    budget_per_iter: Optional[int] = None
     # "per_batch": update gbest immediately after each mini-batch (asynchronous PSO)
     # "per_iteration": update gbest after all mini-batches in the current round finish (synchronous PSO)
     gbest_update_mode: Literal["per_batch", "per_iteration"] = "per_batch"
@@ -187,6 +191,12 @@ class PSOConfig:
     show_nasbench201: bool = False
     seed: int = 42
     output_dir: str = "outputs"
+
+    def __post_init__(self) -> None:
+        if self.max_true_queries is not None and self.max_true_queries <= 0:
+            self.max_true_queries = None
+        if self.budget_per_iter is not None and self.budget_per_iter < 0:
+            self.budget_per_iter = 0
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PSOConfig":

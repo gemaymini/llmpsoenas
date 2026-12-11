@@ -127,7 +127,7 @@ def build_spliced_modification_log(
     net_diff_text = format_transition_diff(prev_arch, final_arch)
     dedup_addon = (
         f"\n[System Deduplication Random Mutation Note] Because the LLM-proposed encoding "
-        f"`{llm_arch}` duplicated an encoding whose true performance had already been queried, "
+        f"`{llm_arch}` duplicated an architecture encoding already evaluated in the search archive, "
         f"the system applied random mutation until unique, resulting in the actual new encoding "
         f"`{final_arch}`. Operator changes introduced by random mutation: {mutation_diff_text}; "
         f"net effective operator changes relative to the previous iteration's original encoding "

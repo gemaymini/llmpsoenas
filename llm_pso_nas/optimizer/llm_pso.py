@@ -190,6 +190,8 @@ class IterationSummary:
     gbest_val_acc: float
     gbest_proxy_score: float
     elapsed_sec: float
+    ref_budget_this_iter: int = 0
+    num_fallback_queries_this_iter: int = 0
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "IterationSummary":
@@ -206,6 +208,10 @@ class IterationSummary:
             gbest_val_acc=float(data["gbest_val_acc"]),
             gbest_proxy_score=float(data["gbest_proxy_score"]),
             elapsed_sec=float(data.get("elapsed_sec", 0.0)),
+            ref_budget_this_iter=int(data.get("ref_budget_this_iter", 0)),
+            num_fallback_queries_this_iter=int(
+                data.get("num_fallback_queries_this_iter", 0)
+            ),
         )
 
 
@@ -283,6 +289,7 @@ class _LoadedResumeState:
     processed_particle_ids: Set[int] = field(default_factory=set)
     batch_size_at_checkpoint: Optional[int] = None
     prev_gbest_val: Optional[float] = None
+    queries_before_iter: Optional[int] = None
     num_queries_iter: int = 0
     num_dedup_iter: int = 0
     num_pbest_updates_iter: int = 0
@@ -333,6 +340,8 @@ class LLMPSONASOptimizer:
         self.gbest: Optional[ArchSnapshot] = None
         self.history: List[IterationSummary] = []
         self.llm_traces: List[Dict[str, Any]] = []
+        # Per-run archive of all encodings whose proxy metric has been evaluated (prevents 1-hop dedup deadlock)
+        self.evaluated_proxy_archive: Dict[str, float] = {}
         self.cumulative_elapsed_sec: float = 0.0
 
     def _is_true_better(self, cand: ArchSnapshot, ref: ArchSnapshot) -> bool:
@@ -357,9 +366,11 @@ class LLMPSONASOptimizer:
 
         self.particles = []
         self.gbest = None
+        self.evaluated_proxy_archive = {}
 
         for pid, arch in enumerate(init_archs):
             proxy_score = self.proxy.evaluate(arch)
+            self.evaluated_proxy_archive[arch] = proxy_score
             val_acc = self.benchmark.query_validation(arch)
             curr_snap = ArchSnapshot(
                 arch_str=arch,
@@ -415,6 +426,7 @@ class LLMPSONASOptimizer:
             iteration=iteration,
             max_iters=self.cfg.pso.max_iters,
             show_nasbench201=self.cfg.pso.show_nasbench201,
+            input_resolution=self.cfg.input_resolution,
         )
 
         last_parse_err: Optional[Exception] = None
@@ -478,6 +490,34 @@ class LLMPSONASOptimizer:
         limit = self.cfg.pso.max_true_queries
         return limit is not None and self.benchmark.num_unique_queries >= limit
 
+    def _compute_iter_reference_budget(
+        self,
+        iteration: int,
+        queries_before_iter: int,
+    ) -> int:
+        """Compute reference true-query target `budget_per_iter` for `iteration`.
+
+        - If `cfg.pso.budget_per_iter` is explicitly set, uses that value (capped by remaining
+          `max_true_queries` budget if configured).
+        - Otherwise, when `cfg.pso.max_true_queries` is set (default 100), evenly distributes
+          the remaining query budget across remaining iterations up to `max_iters` via
+          `ceil(remaining_budget / remaining_iters)` so full-length runs utilize the budget
+          smoothly while early-stopped runs can finish without exhausting it.
+        """
+        max_q = self.cfg.pso.max_true_queries
+        if self.cfg.pso.budget_per_iter is not None:
+            ref = max(0, int(self.cfg.pso.budget_per_iter))
+            if max_q is not None:
+                ref = min(ref, max(0, max_q - queries_before_iter))
+            return ref
+
+        if max_q is None:
+            return 0
+
+        rem_budget = max(0, max_q - queries_before_iter)
+        rem_iters = max(1, self.cfg.pso.max_iters - iteration + 1)
+        return (rem_budget + rem_iters - 1) // rem_iters
+
     def _redacted_config_dict(self) -> Dict[str, Any]:
         cfg_dict = dataclasses.asdict(self.cfg)
         if cfg_dict["llm"].get("api_key"):
@@ -526,21 +566,33 @@ class LLMPSONASOptimizer:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             fh.flush()
 
-    def _warm_proxy_cache_from_state(self) -> None:
-        if not self.proxy.use_cache:
-            return
+    def _populate_evaluated_proxy_archive_from_state(self) -> None:
+        """Ensure `self.evaluated_proxy_archive` includes all snapshots present in swarm state."""
         if self.gbest is not None:
-            self.proxy._cache.setdefault(self.gbest.arch_str, self.gbest.proxy_score)
+            self.evaluated_proxy_archive.setdefault(
+                self.gbest.arch_str, self.gbest.proxy_score
+            )
         for p in self.particles:
-            self.proxy._cache.setdefault(p.current.arch_str, p.current.proxy_score)
-            self.proxy._cache.setdefault(p.pbest.arch_str, p.pbest.proxy_score)
+            self.evaluated_proxy_archive.setdefault(
+                p.current.arch_str, p.current.proxy_score
+            )
+            self.evaluated_proxy_archive.setdefault(
+                p.pbest.arch_str, p.pbest.proxy_score
+            )
             if p.inertia is not None:
-                self.proxy._cache.setdefault(
+                self.evaluated_proxy_archive.setdefault(
                     p.inertia.prev_arch, p.inertia.prev_proxy_score
                 )
-                self.proxy._cache.setdefault(
+                self.evaluated_proxy_archive.setdefault(
                     p.inertia.new_arch, p.inertia.new_proxy_score
                 )
+
+    def _warm_proxy_cache_from_state(self) -> None:
+        self._populate_evaluated_proxy_archive_from_state()
+        if not self.proxy.use_cache:
+            return
+        for arch_k, score_v in self.evaluated_proxy_archive.items():
+            self.proxy._cache.setdefault(arch_k, score_v)
 
     def _validate_saved_config_compatibility(
         self,
@@ -599,6 +651,7 @@ class LLMPSONASOptimizer:
             "particles": [p.to_dict() for p in self.particles],
             "history": [dataclasses.asdict(h) for h in self.history],
             "queried_val_archive": dict(self.benchmark.queried_val_archive),
+            "evaluated_proxy_archive": dict(self.evaluated_proxy_archive),
             "total_val_query_calls": self.benchmark.total_val_query_calls,
             "proxy_cache": dict(self.proxy._cache) if self.proxy.use_cache else {},
             "rng_state": _serialize_rng_state(self.rng),
@@ -635,6 +688,15 @@ class LLMPSONASOptimizer:
                 int(raw.get("total_val_query_calls", 0)),
                 len(self.benchmark.queried_val_archive),
             )
+
+            self.evaluated_proxy_archive = {}
+            if isinstance(raw.get("evaluated_proxy_archive"), dict):
+                for k, v in raw["evaluated_proxy_archive"].items():
+                    self.evaluated_proxy_archive[normalize_arch_str(k)] = float(v)
+            elif isinstance(raw.get("proxy_cache"), dict):
+                # Backward-compatible fallback for legacy single-run checkpoints
+                for k, v in raw["proxy_cache"].items():
+                    self.evaluated_proxy_archive[normalize_arch_str(k)] = float(v)
 
             if self.proxy.use_cache and isinstance(raw.get("proxy_cache"), dict):
                 for k, v in raw["proxy_cache"].items():
@@ -675,6 +737,11 @@ class LLMPSONASOptimizer:
                     if iter_state.get("prev_gbest_val") is not None
                     else None
                 ),
+                queries_before_iter=(
+                    int(iter_state["queries_before_iter"])
+                    if iter_state.get("queries_before_iter") is not None
+                    else None
+                ),
                 num_queries_iter=int(iter_state.get("num_queries_iter", 0)),
                 num_dedup_iter=int(iter_state.get("num_dedup_iter", 0)),
                 num_pbest_updates_iter=int(iter_state.get("num_pbest_updates_iter", 0)),
@@ -705,7 +772,14 @@ class LLMPSONASOptimizer:
             self.benchmark.total_val_query_calls = len(
                 self.benchmark.queried_val_archive
             )
+            self.evaluated_proxy_archive = {}
+            if isinstance(raw.get("evaluated_proxy_archive"), dict):
+                for k, v in raw["evaluated_proxy_archive"].items():
+                    self.evaluated_proxy_archive[normalize_arch_str(k)] = float(v)
             self._warm_proxy_cache_from_state()
+            for arch_k in self.benchmark.queried_val_archive:
+                if arch_k not in self.evaluated_proxy_archive:
+                    self.evaluated_proxy_archive[arch_k] = self.proxy.evaluate(arch_k)
 
             completed_iters = int(res.get("total_iterations_run", len(self.history)))
             # Deterministic non-overlapping RNG continuation when resuming from legacy result file
@@ -865,6 +939,11 @@ class LLMPSONASOptimizer:
                 )
                 assert prev_gbest_val is not None
                 num_queries_iter = rstate.num_queries_iter
+                queries_before_iter = (
+                    rstate.queries_before_iter
+                    if rstate.queries_before_iter is not None
+                    else max(0, self.benchmark.num_unique_queries - num_queries_iter)
+                )
                 num_dedup_iter = rstate.num_dedup_iter
                 num_pbest_updates_iter = rstate.num_pbest_updates_iter
                 pending_gbest_candidates = list(rstate.pending_gbest_candidates)
@@ -895,6 +974,7 @@ class LLMPSONASOptimizer:
             else:
                 prev_gbest_val = self.gbest.true_val_acc
                 assert prev_gbest_val is not None
+                queries_before_iter = self.benchmark.num_unique_queries
                 num_queries_iter = 0
                 num_dedup_iter = 0
                 num_pbest_updates_iter = 0
@@ -904,6 +984,11 @@ class LLMPSONASOptimizer:
                 processed_ids = set()
                 indexed_batches = list(enumerate(all_batches))
                 total_batches_this_iter = len(all_batches)
+
+            ref_budget_this_iter = self._compute_iter_reference_budget(
+                iteration=iteration,
+                queries_before_iter=queries_before_iter,
+            )
 
             for batch_idx, mini_batch in indexed_batches:
                 if self._budget_reached():
@@ -921,12 +1006,15 @@ class LLMPSONASOptimizer:
                     llm_arch = proposal.new_arch
                     llm_reason = proposal.reason
 
-                    # Deduplicate against all encodings whose true performance was already queried
-                    queried_set = set(self.benchmark.queried_val_archive.keys())
-                    if llm_arch in queried_set:
+                    # Deduplicate against all encodings already evaluated by proxy or true oracle
+                    # to eliminate 1-hop repetition deadlocks and unlock 2-hop valley crossing
+                    forbidden_set = set(self.evaluated_proxy_archive.keys()) | set(
+                        self.benchmark.queried_val_archive.keys()
+                    )
+                    if llm_arch in forbidden_set:
                         final_arch, _ = mutate_until_unique(
                             arch_str=llm_arch,
-                            forbidden=queried_set,
+                            forbidden=forbidden_set,
                             rng=self.rng,
                             avoid_disconnected=self.cfg.pso.avoid_disconnected,
                         )
@@ -936,8 +1024,9 @@ class LLMPSONASOptimizer:
                         final_arch = llm_arch
                         was_dedup_mutated = False
 
-                    # Step 3.2: Evaluate proxy metric; gate true query by comparing against pbest proxy
+                    # Step 3.2: Evaluate proxy metric, record in proxy archive, and check pbest gate
                     new_proxy_score = self.proxy.evaluate(final_arch)
+                    self.evaluated_proxy_archive[final_arch] = new_proxy_score
                     new_true_val_acc: Optional[float] = None
 
                     if self.proxy.is_better(new_proxy_score, particle.pbest.proxy_score):
@@ -1014,6 +1103,7 @@ class LLMPSONASOptimizer:
                             "batch_size_at_checkpoint": batch_size,
                             "processed_particle_ids": sorted(processed_ids),
                             "prev_gbest_val": prev_gbest_val,
+                            "queries_before_iter": queries_before_iter,
                             "num_queries_iter": num_queries_iter,
                             "num_dedup_iter": num_dedup_iter,
                             "num_pbest_updates_iter": num_pbest_updates_iter,
@@ -1023,6 +1113,71 @@ class LLMPSONASOptimizer:
                             "elapsed_sec": partial_elapsed,
                         },
                     )
+
+            # Budget-aware fallback queries: if fewer than `ref_budget_this_iter` particles passed
+            # the pbest proxy gate (`k < ref_budget_this_iter`), query the top `ref_budget_this_iter - k`
+            # unqueried candidates of this iteration ranked by proxy score so high-proxy suboptimal
+            # pbests cannot permanently lock out lower-proxy / higher-true-accuracy architectures.
+            num_gate_queries_iter = num_queries_iter
+            num_fallback_queries_iter = 0
+            if (
+                num_gate_queries_iter < ref_budget_this_iter
+                and not self._budget_reached()
+            ):
+                shortfall = ref_budget_this_iter - num_gate_queries_iter
+                unqueried_candidates = [
+                    p
+                    for p in self.particles
+                    if p.particle_id in processed_ids
+                    and p.current.true_val_acc is None
+                    and p.current.arch_str not in self.benchmark.queried_val_archive
+                ]
+                if self.proxy.higher_is_better:
+                    unqueried_candidates.sort(
+                        key=lambda p: (-p.current.proxy_score, p.particle_id)
+                    )
+                else:
+                    unqueried_candidates.sort(
+                        key=lambda p: (p.current.proxy_score, p.particle_id)
+                    )
+
+                for particle in unqueried_candidates:
+                    if num_fallback_queries_iter >= shortfall or self._budget_reached():
+                        break
+                    cand_arch = particle.current.arch_str
+                    if cand_arch in self.benchmark.queried_val_archive:
+                        continue
+                    cand_proxy_score = particle.current.proxy_score
+                    fallback_val_acc = self.benchmark.query_validation(cand_arch)
+                    num_queries_iter += 1
+                    num_fallback_queries_iter += 1
+
+                    particle.current.true_val_acc = fallback_val_acc
+                    if particle.inertia is not None:
+                        particle.inertia.new_true_val_acc = fallback_val_acc
+
+                    queried_snap = ArchSnapshot(
+                        arch_str=cand_arch,
+                        proxy_score=cand_proxy_score,
+                        true_val_acc=fallback_val_acc,
+                    )
+                    if self._is_true_better(queried_snap, particle.pbest):
+                        particle.pbest = ArchSnapshot(
+                            arch_str=cand_arch,
+                            proxy_score=cand_proxy_score,
+                            true_val_acc=fallback_val_acc,
+                        )
+                        num_pbest_updates_iter += 1
+
+                    if self.cfg.pso.gbest_update_mode == "per_batch":
+                        if self._is_true_better(queried_snap, self.gbest):
+                            self.gbest = ArchSnapshot(
+                                arch_str=cand_arch,
+                                proxy_score=cand_proxy_score,
+                                true_val_acc=fallback_val_acc,
+                            )
+                    else:
+                        pending_gbest_candidates.append(queried_snap)
 
             # Synchronous gbest update option
             if self.cfg.pso.gbest_update_mode == "per_iteration":
@@ -1071,6 +1226,8 @@ class LLMPSONASOptimizer:
                 gbest_val_acc=self.gbest.true_val_acc,
                 gbest_proxy_score=self.gbest.proxy_score,
                 elapsed_sec=total_iter_elapsed,
+                ref_budget_this_iter=ref_budget_this_iter,
+                num_fallback_queries_this_iter=num_fallback_queries_iter,
             )
             self.history.append(summary)
 
@@ -1083,12 +1240,15 @@ class LLMPSONASOptimizer:
             )
 
             logger.info(
-                "Iter %02d/%02d %s | +queries=%d (total=%d) | dedup=%d | pbest_up=%d | "
-                "gbest_val=%.2f%% | gbest_%s=%.4f | patience=%d/%d | %.2fs",
+                "Iter %02d/%02d %s | +queries=%d (gate=%d, fill=%d, ref=%d, total=%d) | "
+                "dedup=%d | pbest_up=%d | gbest_val=%.2f%% | gbest_%s=%.4f | patience=%d/%d | %.2fs",
                 iteration,
                 self.cfg.pso.max_iters,
                 "[WARMUP]" if is_warmup else "[SEARCH]",
                 num_queries_iter,
+                num_gate_queries_iter,
+                num_fallback_queries_iter,
+                ref_budget_this_iter,
                 self.benchmark.num_unique_queries,
                 num_dedup_iter,
                 num_pbest_updates_iter,
@@ -1100,12 +1260,6 @@ class LLMPSONASOptimizer:
                 summary.elapsed_sec,
             )
 
-            if self._budget_reached():
-                stop_reason = (
-                    f"reached_max_true_queries ({self.cfg.pso.max_true_queries})"
-                )
-                break
-
             if (
                 self.cfg.pso.enable_early_stopping
                 and not is_warmup
@@ -1116,6 +1270,15 @@ class LLMPSONASOptimizer:
                     f"patience={self.cfg.pso.early_stop_patience})"
                 )
                 logger.info("Early stopping triggered at iteration %d: %s", iteration, stop_reason)
+                break
+
+            if self._budget_reached():
+                if iteration >= self.cfg.pso.max_iters:
+                    stop_reason = f"reached_max_iters ({self.cfg.pso.max_iters})"
+                else:
+                    stop_reason = (
+                        f"reached_max_true_queries ({self.cfg.pso.max_true_queries})"
+                    )
                 break
 
         # Step 4: Select architecture with highest validation true accuracy and query final test accuracy
@@ -1174,6 +1337,7 @@ class LLMPSONASOptimizer:
             "use_mock_llm": isinstance(self.llm, MockLLMClient),
             "result": result.to_dict(),
             "queried_val_archive": self.benchmark.queried_val_archive,
+            "evaluated_proxy_archive": self.evaluated_proxy_archive,
         }
         _atomic_write_json(summary_path, payload)
 

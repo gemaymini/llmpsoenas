@@ -14,8 +14,9 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
+from ..config import DATASET_DEFAULT_RESOLUTION, DATASET_NUM_CLASSES
 from ..particle import (
     ArchSnapshot,
     InertiaRecord,
@@ -98,6 +99,7 @@ def build_pso_batch_prompt(
     iteration: int = 1,
     max_iters: int = 30,
     show_nasbench201: bool = False,
+    input_resolution: Optional[int] = None,
 ) -> str:
     """Build the 6-section dynamic English PSO prompt for a mini-batch of particles."""
     proxy_direction = (
@@ -105,6 +107,17 @@ def build_pso_batch_prompt(
         if proxy_higher_is_better
         else "lower values indicate better expected performance"
     )
+    resolved_res = (
+        int(input_resolution)
+        if input_resolution is not None
+        else DATASET_DEFAULT_RESOLUTION.get(dataset, 32)
+    )
+    num_classes = DATASET_NUM_CLASSES.get(dataset)
+    s1_res = resolved_res
+    s2_res = max(1, resolved_res // 2)
+    s3_res = max(1, resolved_res // 4)
+    class_desc = f", {num_classes} classes" if num_classes is not None else ""
+    linear_out = str(num_classes) if num_classes is not None else "num_classes"
 
     section_1_role = (
         "## 1. Role Definition\n"
@@ -130,8 +143,10 @@ def build_pso_batch_prompt(
 
     section_2_space = (
         space_heading
-        + f"The target dataset is `{dataset}`. Architecture quality is evaluated using both the zero-cost "
-        f"proxy metric `{proxy_name}` ({proxy_direction}) and true validation accuracy (`%`, higher is better). "
+        + f"The target dataset is `{dataset}` (input RGB image resolution `{resolved_res}x{resolved_res}`, "
+        f"tensor shape `3x{resolved_res}x{resolved_res}`{class_desc}). Architecture quality is evaluated using "
+        f"both the zero-cost proxy metric `{proxy_name}` ({proxy_direction}) and true validation accuracy "
+        f"(`%`, higher is better). "
         + space_spec_intro
         + "1. **Encoding Format**:\n"
         "   Every cell architecture is uniquely represented by a string of the exact form:\n"
@@ -154,13 +169,17 @@ def build_pso_batch_prompt(
         "path `0->1->2->3` is the deepest 3-hop cascaded transformation path inside a cell, while `0->1->3` and `0->2->3` "
         "are 2-hop multi-branch pathways. At least one active (non-`none`) directed path must connect Node `0` to Node `3` "
         "to avoid disconnected zero-output networks or dead-end branches.\n\n"
-        "4. **Macro Network Construction**:\n"
-        "   - Input images first pass through a fixed Stem layer: `3x3 Conv2d(3 -> 16) + BatchNorm2d(16)`;\n"
+        "4. **Macro Network Construction & Spatial Feature-Map Scales**:\n"
+        f"   - Input RGB images of spatial resolution `{resolved_res}x{resolved_res}` (`3x{resolved_res}x{resolved_res}`) "
+        f"first pass through a fixed stride-1 Stem layer: `3x3 Conv2d(3 -> 16, padding=1) + BatchNorm2d(16)` "
+        f"(preserving spatial size `{s1_res}x{s1_res}`);\n"
         "   - The backbone consists of 3 sequential stages, each stacking `N = 5` identical copies of the searched cell "
-        "(15 searched cells in total) with channel widths `16`, `32`, and `64` respectively;\n"
+        f"(15 searched cells in total) with channel widths `16`, `32`, and `64` and spatial feature-map sizes "
+        f"`{s1_res}x{s1_res}` (Stage 1), `{s2_res}x{s2_res}` (Stage 2), and `{s3_res}x{s3_res}` (Stage 3) respectively;\n"
         "   - Between adjacent stages, a fixed `ResNetBasicblock(stride=2)` downsamples spatial resolution by 2x "
+        f"(`{s1_res}x{s1_res} -> {s2_res}x{s2_res}` and `{s2_res}x{s2_res} -> {s3_res}x{s3_res}`) "
         "and doubles channel dimensionality (`16 -> 32`, `32 -> 64`);\n"
-        "   - The network concludes with `BatchNorm2d(64) -> ReLU -> GlobalAvgPool(1x1) -> Linear(64, num_classes)`."
+        f"   - The network concludes with `BatchNorm2d(64) -> ReLU -> GlobalAvgPool({s3_res}x{s3_res} -> 1x1) -> Linear(64, {linear_out})`."
     )
 
     section_3_cot = (

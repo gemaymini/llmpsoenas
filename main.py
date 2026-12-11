@@ -171,9 +171,23 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
     )
     parser.add_argument(
         "--max-true-queries",
+        "--budget",
+        dest="max_true_queries",
+        type=int,
+        default=_d(100),
+        help=(
+            "Total unique true validation query budget across initialization and search "
+            "(default: 100; pass 0 or negative for unlimited; early stopping may finish below budget)"
+        ),
+    )
+    parser.add_argument(
+        "--budget-per-iter",
         type=int,
         default=_d(None),
-        help="Optional cap on total unique true validation queries",
+        help=(
+            "Optional explicit per-iteration reference true-query target; defaults to dynamic "
+            "ceil(remaining_budget / remaining_iters) when --max-true-queries is enabled"
+        ),
     )
     parser.add_argument(
         "--gbest-update-mode",
@@ -740,6 +754,11 @@ def main(argv: list[str] | None = None) -> int:
                 if "max_true_queries" in explicit_keys
                 else saved_exp_cfg.pso.max_true_queries
             ),
+            budget_per_iter=(
+                args.budget_per_iter
+                if "budget_per_iter" in explicit_keys
+                else saved_exp_cfg.pso.budget_per_iter
+            ),
             gbest_update_mode=(
                 args.gbest_update_mode
                 if "gbest_update_mode" in explicit_keys
@@ -790,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
             warmup_iters=args.warmup_iters,
             early_stop_patience=args.patience,
             max_true_queries=args.max_true_queries,
+            budget_per_iter=args.budget_per_iter,
             gbest_update_mode=args.gbest_update_mode,
             show_nasbench201=args.show_nasbench201,
             seed=seeds[0],
