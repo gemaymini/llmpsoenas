@@ -78,8 +78,8 @@ if [[ "${IS_MOCK}" -eq 0 && -z "${BENCHMARK_PATH}" ]]; then
   exit 1
 fi
 
-DATASETS=("cifar10" "cifar100" "ImageNet16-120")
-OUT_SUBDIRS=("cifar10_multiseed" "cifar100_multiseed" "ImageNet_multiseed")
+DATASETS=("ImageNet16-120" "cifar10" "cifar100" )
+OUT_SUBDIRS=("ImageNet_multiseed" "cifar10_multiseed" "cifar100_multiseed" )
 
 echo "========================================================================"
 echo "Starting Sequential 3-Dataset LLM-PSO-NAS Experiments"
