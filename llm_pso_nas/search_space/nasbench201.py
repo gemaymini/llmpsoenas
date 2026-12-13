@@ -199,7 +199,7 @@ def diff_architectures(arch_a: str, arch_b: str) -> list[EdgeDiff]:
 
 
 def format_comparison_diff(curr_arch: str, ref_arch: str, ref_name: str) -> str:
-    """Format differences between a particle's current encoding and a reference (pbest/gbest)."""
+    """Format edge differences against the previous encoding, pbest or gbest."""
     diffs = diff_architectures(curr_arch, ref_arch)
     if not diffs:
         return f"Identical to {ref_name} (all 6 edges use the exact same operators; no difference)."

@@ -316,8 +316,9 @@ class LLMPSONASOptimizer:
          prompt framework:
          a) Obtain proposed new encodings and untruncated modification logs.
          b) Deduplicate: if a proposed encoding duplicates any encoding whose true performance
-            has already been queried, randomly mutate until unique and splice the mutation
-            changes into the inertia log.
+            has already been queried, randomly mutate until unique. The next inertia
+            prompt compares the previous and actual evaluated positions edge by edge,
+            together with their scores.
          c) Compute proxy score of the new encoding; if strictly better than corresponding
             pbest's proxy score, query true validation performance and update pbest & gbest.
       4. Support early stopping with k-round warmup (first k rounds excluded from patience).
@@ -520,7 +521,8 @@ class LLMPSONASOptimizer:
             fallback_proposals[p.particle_id] = ParticleProposal(
                 particle_id=p.particle_id,
                 new_arch=cand_arch,
-                reason="[System Fallback] LLM output format parsing failed in this iteration; applied a single-edge random exploratory mutation to sustain swarm evolution.",
+                reason="",
+                is_fallback=True,
             )
         return fallback_proposals
 
@@ -721,12 +723,31 @@ class LLMPSONASOptimizer:
                     p.inertia.new_arch, p.inertia.new_proxy_score
                 )
 
-    def _warm_proxy_cache_from_state(self) -> None:
+    def _refresh_proxy_scores(self, rstate: _LoadedResumeState) -> None:
+        """Re-score old archives once without repeating any validation queries."""
+        assert self.gbest is not None
+        logger.info("Refreshing saved %s scores for version %d", self.proxy.name, self.proxy.score_version)
         self._populate_evaluated_proxy_archive_from_state()
-        if not self.proxy.use_cache:
-            return
-        for arch_k, score_v in self.evaluated_proxy_archive.items():
-            self.proxy._cache.setdefault(arch_k, score_v)
+        scores = self.evaluated_proxy_archive
+        for arch in scores:
+            scores[arch] = self.proxy.evaluate(arch)
+
+        def score_for(arch: str) -> float:
+            if arch not in scores:
+                scores[arch] = self.proxy.evaluate(arch)
+            return scores[arch]
+
+        for snapshot in [self.gbest, *rstate.pending_gbest_candidates]:
+            snapshot.proxy_score = score_for(snapshot.arch_str)
+        for particle in self.particles:
+            particle.current.proxy_score = score_for(particle.current.arch_str)
+            particle.pbest.proxy_score = score_for(particle.pbest.arch_str)
+            if particle.inertia is not None:
+                inertia = particle.inertia
+                inertia.prev_proxy_score = score_for(inertia.prev_arch)
+                inertia.new_proxy_score = score_for(inertia.new_arch)
+        for entry in self.history:
+            entry.gbest_proxy_score = score_for(entry.gbest_arch)
 
     def _validate_saved_config_compatibility(
         self,
@@ -785,6 +806,7 @@ class LLMPSONASOptimizer:
             "particles": [p.to_dict() for p in self.particles],
             "history": [dataclasses.asdict(h) for h in self.history],
             "queried_val_archive": dict(self.benchmark.queried_val_archive),
+            "proxy_score_version": self.proxy.score_version,
             "evaluated_proxy_archive": dict(self.evaluated_proxy_archive),
             "total_val_query_calls": self.benchmark.total_val_query_calls,
             "proxy_cache": dict(self.proxy._cache) if self.proxy.use_cache else {},
@@ -831,11 +853,6 @@ class LLMPSONASOptimizer:
                 # Backward-compatible fallback for legacy single-run checkpoints
                 for k, v in raw["proxy_cache"].items():
                     self.evaluated_proxy_archive[normalize_arch_str(k)] = float(v)
-
-            if self.proxy.use_cache and isinstance(raw.get("proxy_cache"), dict):
-                for k, v in raw["proxy_cache"].items():
-                    self.proxy._cache[normalize_arch_str(k)] = float(v)
-            self._warm_proxy_cache_from_state()
 
             if raw.get("rng_state") is not None:
                 _restore_rng_state(self.rng, raw["rng_state"])
@@ -910,11 +927,6 @@ class LLMPSONASOptimizer:
             if isinstance(raw.get("evaluated_proxy_archive"), dict):
                 for k, v in raw["evaluated_proxy_archive"].items():
                     self.evaluated_proxy_archive[normalize_arch_str(k)] = float(v)
-            self._warm_proxy_cache_from_state()
-            for arch_k in self.benchmark.queried_val_archive:
-                if arch_k not in self.evaluated_proxy_archive:
-                    self.evaluated_proxy_archive[arch_k] = self.proxy.evaluate(arch_k)
-
             completed_iters = int(res.get("total_iterations_run", len(self.history)))
             # Deterministic non-overlapping RNG continuation when resuming from legacy result file
             self.rng = random.Random(f"{self.cfg.pso.seed}:resume:{completed_iters}")
@@ -936,6 +948,20 @@ class LLMPSONASOptimizer:
             raise ValueError(
                 f"Resume artifact '{source_path}' contains incomplete swarm or gbest state."
             )
+
+        if raw.get("proxy_score_version", 1) != self.proxy.score_version:
+            self._refresh_proxy_scores(rstate)
+        else:
+            self._populate_evaluated_proxy_archive_from_state()
+            if self.proxy.use_cache:
+                if isinstance(raw.get("proxy_cache"), dict):
+                    for k, v in raw["proxy_cache"].items():
+                        self.proxy._cache[normalize_arch_str(k)] = float(v)
+                for arch, score in self.evaluated_proxy_archive.items():
+                    self.proxy._cache.setdefault(arch, score)
+        for arch in self.benchmark.queried_val_archive:
+            if arch not in self.evaluated_proxy_archive:
+                self.evaluated_proxy_archive[arch] = self.proxy.evaluate(arch)
 
         # Ensure archive contains all true-queried particle & gbest snapshots
         if self.gbest.true_val_acc is not None:
@@ -1178,8 +1204,8 @@ class LLMPSONASOptimizer:
                             else:
                                 pending_gbest_candidates.append(queried_snap)
 
-                    # Build next round's inertia log (splicing random mutation changes if any)
-                    spliced_reason = build_spliced_modification_log(
+                    # Keep measured scores attached to the actual position only.
+                    proposal_log = "" if proposal.is_fallback else build_spliced_modification_log(
                         prev_arch=prev_snap.arch_str,
                         llm_arch=llm_arch,
                         final_arch=final_arch,
@@ -1194,9 +1220,9 @@ class LLMPSONASOptimizer:
                         new_arch=final_arch,
                         new_proxy_score=new_proxy_score,
                         new_true_val_acc=new_true_val_acc,
-                        modification_reason=spliced_reason,
+                        modification_reason=proposal_log,
                         was_dedup_mutated=was_dedup_mutated,
-                        llm_raw_arch=llm_arch,
+                        llm_raw_arch=None if proposal.is_fallback else llm_arch,
                     )
                     particle.current = ArchSnapshot(
                         arch_str=final_arch,
@@ -1451,6 +1477,7 @@ class LLMPSONASOptimizer:
             "use_mock_llm": isinstance(self.llm, MockLLMClient),
             "result": result.to_dict(),
             "queried_val_archive": self.benchmark.queried_val_archive,
+            "proxy_score_version": self.proxy.score_version,
             "evaluated_proxy_archive": self.evaluated_proxy_archive,
         }
         _atomic_write_json(summary_path, payload)

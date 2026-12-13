@@ -12,7 +12,13 @@ import contextlib
 import math
 from typing import Iterator, Literal, Optional
 
-from ..search_space.nasbench201 import arch_str_to_ops, has_active_path
+from ..search_space.nasbench201 import (
+    EDGES,
+    arch_str_to_ops,
+    get_active_edges,
+    has_active_path,
+    ops_to_arch_str,
+)
 from .base import BaseProxyEvaluator, register_proxy
 
 
@@ -77,9 +83,32 @@ def network_weight_gaussian_init(net) -> None:
                     nn.init.zeros_(m.bias)
 
 
+def _normalize_parallel_paths(model, ops: tuple[str, ...]) -> None:
+    """Average parallel BN-free inputs at each merge in the proxy model only."""
+    from ..search_space.network import InferCell
+
+    # Normal cells preserve channels and resolution, so both skip and pool
+    # bypass BN. Identical skip signals add coherently: divide by k, not sqrt(k).
+    incoming: dict[int, list[int]] = {}
+    for index, ((_, dst), op) in enumerate(zip(EDGES, ops)):
+        if op in ("skip_connect", "avg_pool_3x3"):
+            incoming.setdefault(dst, []).append(index)
+    for indices in incoming.values():
+        if len(indices) < 2:
+            continue
+        for cell in model.cells:
+            if isinstance(cell, InferCell):
+                for index in indices:
+                    cell.layers[index].register_forward_hook(
+                        lambda module, args, out, count=len(indices): out / count
+                    )
+
+
 @register_proxy("zenscore")
 class ZenScoreEvaluator(BaseProxyEvaluator):
-    """Zen-Score zero-shot proxy evaluator on NAS-Bench-201 TinyNetwork."""
+    """Zen-Score on active NAS-Bench-201 paths with normalized BN-free merges."""
+
+    score_version = 2
 
     def __init__(
         self,
@@ -120,8 +149,15 @@ class ZenScoreEvaluator(BaseProxyEvaluator):
 
     def _compute_score(self, arch_str: str) -> float:
         # Disconnected DAG cells produce identically zero feature maps (Delta == 0 -> log(0) = -inf)
-        if not has_active_path(arch_str):
+        active = set(get_active_edges(arch_str))
+        if not active:
             return self.disconnected_score
+        # Prune before construction so dead BNs contribute neither running variance
+        # nor changes to the random weights and inputs of the active subnetwork.
+        ops = tuple(
+            op if edge in active else "none"
+            for edge, op in zip(EDGES, arch_str_to_ops(arch_str))
+        )
 
         import torch
         import torch.nn as nn
@@ -132,11 +168,14 @@ class ZenScoreEvaluator(BaseProxyEvaluator):
 
         with _isolated_torch_seed(self.deterministic_eval_seed, device):
             model = build_nasbench201_network(
-                arch_str=arch_str,
+                arch_str=ops_to_arch_str(ops),
                 C=self.init_channels,
                 N=self.num_stack_cells,
                 num_classes=self.num_classes,
             ).to(device)
+            _normalize_parallel_paths(model, ops)
+            # Only active cell BNs and the fixed stem, reduction and final BNs remain.
+            active_bns = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
             model.train()
 
             scores: list[float] = []
@@ -174,13 +213,12 @@ class ZenScoreEvaluator(BaseProxyEvaluator):
                         return self.disconnected_score
 
                     log_bn_scaling_factor = 0.0
-                    for m in model.modules():
-                        if isinstance(m, nn.BatchNorm2d):
-                            bn_scaling = torch.sqrt(torch.mean(m.running_var))
-                            bn_val = float(bn_scaling.item())
-                            if bn_val <= 0.0 or not math.isfinite(bn_val):
-                                return self.disconnected_score
-                            log_bn_scaling_factor += math.log(bn_val)
+                    for m in active_bns:
+                        bn_scaling = torch.sqrt(torch.mean(m.running_var))
+                        bn_val = float(bn_scaling.item())
+                        if bn_val <= 0.0 or not math.isfinite(bn_val):
+                            return self.disconnected_score
+                        log_bn_scaling_factor += math.log(bn_val)
 
                     nas_score = math.log(delta_val) + log_bn_scaling_factor
                     if not math.isfinite(nas_score):

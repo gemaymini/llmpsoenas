@@ -17,6 +17,9 @@ from ..search_space.nasbench201 import normalize_arch_str
 class BaseProxyEvaluator(ABC):
     """Unified base class for NAS proxy metrics with caching and direction awareness."""
 
+    # Increment when the metric changes so resumed searches never mix score scales.
+    score_version = 1
+
     def __init__(self, use_cache: bool = True) -> None:
         self.use_cache = use_cache
         self._cache: Dict[str, float] = {}

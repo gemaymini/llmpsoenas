@@ -461,7 +461,7 @@ class FlatProxyEvaluator(BaseProxyEvaluator):
 
 
 class TestLLMPSOIntegration(unittest.TestCase):
-    def test_dedup_splicing_and_prompt_sections(self) -> None:
+    def test_inertia_prompt_compares_actual_evaluations_after_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = ExperimentConfig(
                 proxy=ProxyConfig(proxy_name="param_count"),
@@ -509,18 +509,21 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 self.assertNotIn("nasbench201", p_text.lower())
 
             # First round prompts must have empty inertia
-            self.assertIn(
-                "initial generation particle; no modification log from a previous iteration",
-                scripted_llm.prompts_seen[0],
-            )
+            self.assertIn("None (initial generation).", scripted_llm.prompts_seen[0])
 
-            # Second round prompts must contain spliced deduplication log AND untruncated LLM reason
+            # LLM proposed each original pbest unchanged, then dedup mutated it.
             round2_prompt = scripted_llm.prompts_seen[2]
-            self.assertIn(
-                "Complete and untruncated architectural modification rationale",
-                round2_prompt,
-            )
-            self.assertIn("[System Deduplication Random Mutation Note]", round2_prompt)
+            self.assertNotIn("Previous LLM Proposal", round2_prompt)
+            self.assertNotIn("[LLM Operator Changes]", round2_prompt)
+            self.assertNotIn("No operator changes", round2_prompt)
+            self.assertNotIn("Complete and untruncated architectural modification rationale", round2_prompt)
+            self.assertNotIn("to improve gradient flow.", round2_prompt)
+            self.assertNotIn("[System Deduplication Random Mutation Note]", round2_prompt)
+            self.assertEqual(round2_prompt.count("Proxy Performance (LogParamProxy) Comparison: previous ="), 2)
+            for block in round2_prompt.split("### Particle ID: ")[1:]:
+                inertia = block.split("**[Inertia]")[1].split("**[Cognitive]")[0]
+                self.assertIn("1 edge(s) differ:", inertia)
+                self.assertIn("current encoding uses", inertia)
 
             # Verify inertia encoding consistency on all particles
             for particle in result.final_particles:
@@ -528,9 +531,62 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 assert particle.inertia is not None
                 self.assertEqual(particle.inertia.new_arch, particle.current.arch_str)
                 self.assertTrue(particle.inertia.was_dedup_mutated)
+                self.assertIn("Complete and untruncated", particle.inertia.modification_reason)
+                self.assertNotIn("Random Mutation", particle.inertia.modification_reason)
 
             # Verify output artifact written
             self.assertTrue((Path(tmpdir) / "search_result.json").exists())
+
+    def test_inertia_ignores_legacy_mutation_log_and_system_fallback(self) -> None:
+        from llm_pso_nas.llm.prompt import _format_inertia_block
+        from llm_pso_nas.particle import ArchSnapshot, InertiaRecord, Particle
+
+        original = ops_to_arch_str(["skip_connect"] * 6)
+        proposal = original.replace("skip_connect", "nor_conv_1x1", 1)
+        actual = proposal.replace("skip_connect", "avg_pool_3x3", 1)
+        record = InertiaRecord(
+            original, 10.0, 71.0, actual, 20.0, 75.0,
+            "[LLM Full Modification Reason] first line\nlast line\n"
+            "[System Deduplication Random Mutation Note] system-only details",
+            was_dedup_mutated=True, llm_raw_arch=proposal,
+        )
+        current = ArchSnapshot(actual, 20.0, 75.0)
+        best = ArchSnapshot(original, 10.0, 80.0)
+        prompt = build_pso_batch_prompt([Particle(0, current, best, record)], best)
+        inertia, comparisons = prompt.split("**[Inertia]")[1].split("**[Cognitive]")
+        expected = "\n".join([
+            f"  - Previous Original Encoding: `{original}`",
+            f"  - Evaluated New Encoding: `{actual}`",
+            "  - Encoding Difference Between Current Particle and previous:",
+            "    2 edge(s) differ:",
+            "      - Edge (0->1): current encoding uses `nor_conv_1x1`, previous uses `skip_connect`",
+            "      - Edge (0->2): current encoding uses `avg_pool_3x3`, previous uses `skip_connect`",
+            "  - Proxy Performance (Zen-Score) Comparison: previous = 10.000000, "
+            "current = 20.000000 (current - previous = +10.000000)",
+            "  - True Performance (Validation Accuracy) Comparison: previous = 71.00%, current = 75.00%",
+        ])
+        self.assertIn(expected, inertia)
+        self.assertNotIn(proposal, prompt)
+        self.assertNotIn("first line", prompt)
+        self.assertNotIn("Random Mutation", prompt)
+        self.assertNotIn("system-only details", prompt)
+        cognitive, social = comparisons.split("**[Social]")
+        for block, ref in ((cognitive, "pbest"), (social, "gbest")):
+            self.assertIn(f"current encoding uses `avg_pool_3x3`, {ref} uses `skip_connect`", block)
+            self.assertIn(f"current - {ref} = +10.000000", block)
+        record.modification_reason = "[LLM Full Modification Reason] [System Fallback] random edit"
+        self.assertEqual(_format_inertia_block(record), expected)
+        record.llm_raw_arch = None
+        record.modification_reason = ""
+        record.was_dedup_mutated = False
+        record.new_true_val_acc = None
+        self.assertEqual(_format_inertia_block(record), expected.replace("75.00%", "Not queried"))
+        record.new_arch = original
+        record.new_proxy_score = 10.0
+        identical = _format_inertia_block(record)
+        self.assertIn("Identical to previous", identical)
+        self.assertNotIn("Edge (", identical)
+        self.assertIn("current - previous = +0.000000", identical)
 
     def test_show_nasbench201_prompt_and_cli_option(self) -> None:
         import contextlib
@@ -1704,6 +1760,70 @@ class TestSearchResume(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in current test interpreter")
 class TestZenScorePyTorch(unittest.TestCase):
+    def test_dead_convolutions_and_parallel_skips_do_not_inflate_score(self) -> None:
+        from llm_pso_nas.search_space.network import InferCell
+
+        zen = build_proxy_evaluator(
+            "zenscore", resolution=16, init_channels=4, num_stack_cells=5,
+            batch_size=4, repeat=2, device="cpu", deterministic_eval_seed=42,
+        )
+        n, s, c = "none", "skip_connect", "nor_conv_3x3"
+
+        def score(*ops: str) -> float:
+            return zen.evaluate(ops_to_arch_str(ops))
+
+        direct = score(n, n, n, s, n, n)
+        self.assertGreater(direct, zen.disconnected_score)
+        # Dead ends reachable from the input and branches unreachable from the input.
+        self.assertEqual(score(c, c, c, s, n, n), direct)
+        self.assertEqual(score(n, n, c, s, c, c), direct)
+        self.assertAlmostEqual(score(s, s, s, s, s, s), direct, delta=1e-3)
+        # Parallel identity inputs to node 2 must be normalized before its outgoing BN.
+        conv = score(n, s, n, n, n, c)
+        self.assertAlmostEqual(score(s, s, s, n, n, c), conv, delta=1e-3)
+        self.assertGreater(conv, direct)
+        self.assertLess(score(s, s, s, s, s, c), score(c, c, c, c, c, c))
+
+        # The benchmark network itself still sums all four paths.
+        cell = InferCell((s,) * 6, 4, 4)
+        x = torch.ones(1, 4, 2, 2)
+        self.assertTrue(torch.equal(cell(x), 4 * x))
+
+    def test_resume_refreshes_legacy_zen_scores_without_new_queries(self) -> None:
+        def make_zen():
+            return build_proxy_evaluator(
+                "zenscore", resolution=16, init_channels=2, num_stack_cells=1,
+                batch_size=2, repeat=1, device="cpu",
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = ExperimentConfig(pso=PSOConfig(
+                num_particles=2, max_iters=1, output_dir=tmpdir, avoid_disconnected=True,
+            ))
+            original = LLMPSONASOptimizer(cfg, make_zen(), MockNASBench201Evaluator(), MockLLMClient())
+            baseline = original.run()
+            for filename in ("checkpoint.json", "search_result.json"):
+                path = Path(tmpdir) / filename
+                saved = json.loads(path.read_text())
+                self.assertEqual(saved.pop("proxy_score_version"), 2)
+                for key in ("evaluated_proxy_archive", "proxy_cache"):
+                    if key in saved:
+                        saved[key] = dict.fromkeys(saved[key], 9999.0)
+                if "particles" in saved:
+                    saved["particles"][0]["pbest"]["proxy_score"] = 9999.0
+                    saved["gbest"]["proxy_score"] = 9999.0
+                legacy = Path(tmpdir) / ("old_" + filename)
+                legacy.write_text(json.dumps(saved))
+                resumed = LLMPSONASOptimizer(cfg, make_zen(), MockNASBench201Evaluator(), MockLLMClient())
+                result = resumed.run(resume_from=legacy)
+                self.assertEqual(resumed.evaluated_proxy_archive, original.evaluated_proxy_archive)
+                self.assertEqual(result.gbest_snapshot, baseline.gbest_snapshot)
+                self.assertEqual(result.final_particles, baseline.final_particles)
+                self.assertEqual(resumed.benchmark.total_val_query_calls, baseline.total_unique_true_queries)
+            again = LLMPSONASOptimizer(cfg, make_zen(), MockNASBench201Evaluator(), MockLLMClient())
+            again.run(resume=True)
+            self.assertEqual(again.proxy.num_evaluations, 0)
+
     def test_zenscore_connected_vs_disconnected(self) -> None:
         zen = build_proxy_evaluator(
             "zenscore",

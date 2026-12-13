@@ -48,16 +48,9 @@ class ArchSnapshot:
 
 @dataclass
 class InertiaRecord:
-    """Modification log from the previous iteration (maps PSO inertia into dynamic prompt).
+    """Previous and actual evaluated positions with their scores for the inertia prompt.
 
-    Contains all 7 required fields without truncation:
-    1. prev_arch: 上一轮原编码
-    2. prev_proxy_score: 原编码的代理指标性能
-    3. prev_true_val_acc: 原编码的真实性能（如果有）
-    4. new_arch: 改动后的新编码（若经历去重随机变异，则为变异后的最终真实编码）
-    5. new_proxy_score: 新编码的代理指标性能
-    6. new_true_val_acc: 新编码的真实性能（如果有）
-    7. modification_reason: 上一轮LLM给出的完整改动原因（不截断）+（如有）去重随机变异拼接日志
+    Proposal and mutation metadata are kept for local records only.
     """
 
     prev_arch: str
@@ -107,33 +100,14 @@ def build_spliced_modification_log(
     llm_reason: str,
     was_dedup_mutated: bool,
 ) -> str:
-    """Construct the complete untruncated inertia log, splicing random mutation diffs if triggered.
-
-    Ensures next iteration's inertia text accurately matches `final_arch` while preserving
-    100% of the LLM's original explanation without truncation.
-    """
+    """Keep the LLM's edits and explanation for local records, retaining the legacy signature."""
     llm_diff_text = format_transition_diff(prev_arch, llm_arch)
     full_reason = llm_reason.strip()
 
-    base_log = (
+    return (
         f"[LLM Operator Changes] {llm_diff_text}\n"
         f"[LLM Full Modification Reason] {full_reason}"
     )
-
-    if not was_dedup_mutated:
-        return base_log
-
-    mutation_diff_text = format_transition_diff(llm_arch, final_arch)
-    net_diff_text = format_transition_diff(prev_arch, final_arch)
-    dedup_addon = (
-        f"\n[System Deduplication Random Mutation Note] Because the LLM-proposed encoding "
-        f"`{llm_arch}` duplicated an architecture encoding already evaluated in the search archive, "
-        f"the system applied random mutation until unique, resulting in the actual new encoding "
-        f"`{final_arch}`. Operator changes introduced by random mutation: {mutation_diff_text}; "
-        f"net effective operator changes relative to the previous iteration's original encoding "
-        f"`{prev_arch}`: {net_diff_text}."
-    )
-    return base_log + dedup_addon
 
 
 @dataclass

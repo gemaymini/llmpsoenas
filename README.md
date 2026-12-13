@@ -9,9 +9,10 @@
    - 内置与官方 `xautodl` 完全一致的 `TinyNetwork`（含 `forward_pre_GAP`），无需依赖旧版 `xautodl` 包即可直接构建网络计算零成本代理指标。
 2. **可扩展零成本代理评估框架**（`llm_pso_nas/proxies/`）：
    - 抽象基类 `BaseProxyEvaluator` + `@register_proxy` 注册器，内置评估缓存与指标方向感知（`higher_is_better`）；
-   - 默认实现与 Zen-NAS（ICCV 2021）原文及官方 `compute_zen_score.py` 一致的 `ZenScoreEvaluator`。
+   - `ZenScoreEvaluator` 在 Zen-NAS 的扰动与 BN 缩放公式上增加了两项修正。构建代理网络前，按 `get_active_edges` 将不在输入到输出路径上的边置为 `none`，仅统计有效边和固定骨干中的 BN。对同一节点的多条无 BN 入边（`skip_connect` 和 `avg_pool_3x3`）取平均，再与卷积分支相加，避免重复叠加相同信号。原始架构编码和基准网络保持不变。
+   - 新版 Zen-Score 的 `proxy_score_version` 为 2。续搜旧版检查点时会重新计算已归档的代理分，复用原有验证集查询结果。首次恢复可能较慢。
 3. **动态提示词映射 PSO 三要素**（`llm_pso_nas/llm/` & `llm_pso_nas/optimizer/`）：
-   - **惯性（Inertia）**：上一轮原编码、代理/真实性能、新编码、代理/真实性能、完整不截断的 LLM 改动原因（若触发去重随机变异，自动拼接随机变异算子变化）；
+   - **惯性（Inertia）** 对比上一轮实际评估的新编码与上一轮原编码，列出逐边算子差异、两者的代理分及差值（新分减原分）和可用验证精度。若发生去重变异，以变异后实际评估的编码为准。上一轮的 LLM 原始提议、修改理由和系统变异日志均不进入惯性提示。
    - **认知（Cognitive）**：当前编码与 `pbest` 的逐边算子差异及代理/真实性能对比；
    - **社会（Social）**：当前编码与 `gbest` 的逐边算子差异及代理/真实性能对比；
    - 默认调用 `model="deepseek-v4.1-flash"`，`api_base="https://token0001.com/v1"`，开启低强度思考模式 `thinking={"type": "enabled"}` + `reasoning_effort="low"`（也可传 `--no-thinking` 切换为非思考极速模式）。

@@ -45,54 +45,50 @@ class ParticleProposal:
     particle_id: int
     new_arch: str
     reason: str
+    is_fallback: bool = False
 
 
-def _format_inertia_block(inertia: InertiaRecord | None, proxy_name: str) -> str:
-    if inertia is None:
-        return "  None (initial generation particle; no modification log from a previous iteration)."
-
+def _format_comparison(
+    curr: ArchSnapshot, ref: ArchSnapshot, ref_name: str, proxy_name: str
+) -> str:
+    """Compare the actual current position with the previous position, pbest or gbest."""
+    diff_str = format_comparison_diff(curr.arch_str, ref.arch_str, ref_name=ref_name)
+    proxy_delta = curr.proxy_score - ref.proxy_score
     return (
-        f"  - Previous Original Encoding: `{inertia.prev_arch}`\n"
-        f"  - Original Encoding Proxy Performance ({proxy_name}): {format_proxy_score(inertia.prev_proxy_score)}\n"
-        f"  - Original Encoding True Performance (Validation Accuracy): {format_optional_acc(inertia.prev_true_val_acc)}\n"
-        f"  - Modified New Encoding: `{inertia.new_arch}`\n"
-        f"  - New Encoding Proxy Performance ({proxy_name}): {format_proxy_score(inertia.new_proxy_score)}\n"
-        f"  - New Encoding True Performance (Validation Accuracy): {format_optional_acc(inertia.new_true_val_acc)}\n"
-        f"  - Previous Iteration Modification Reason (Full Untruncated Log):\n"
-        + "\n".join(f"    {line}" for line in inertia.modification_reason.splitlines())
+        f"  - Encoding Difference Between Current Particle and {ref_name}:\n"
+        + "\n".join(f"    {line}" for line in diff_str.splitlines())
+        + "\n"
+        f"  - Proxy Performance ({proxy_name}) Comparison: {ref_name} = {format_proxy_score(ref.proxy_score)}, "
+        f"current = {format_proxy_score(curr.proxy_score)} (current - {ref_name} = {proxy_delta:+.6f})\n"
+        f"  - True Performance (Validation Accuracy) Comparison: {ref_name} = {format_optional_acc(ref.true_val_acc)}, "
+        f"current = {format_optional_acc(curr.true_val_acc)}"
+    )
+
+
+def _format_inertia_block(inertia: InertiaRecord | None, proxy_name: str = "Zen-Score") -> str:
+    if inertia is None:
+        return "  None (initial generation)."
+
+    previous = ArchSnapshot(inertia.prev_arch, inertia.prev_proxy_score, inertia.prev_true_val_acc)
+    current = ArchSnapshot(inertia.new_arch, inertia.new_proxy_score, inertia.new_true_val_acc)
+    return (
+        f"  - Previous Original Encoding: `{previous.arch_str}`\n"
+        f"  - Evaluated New Encoding: `{current.arch_str}`\n"
+        + _format_comparison(current, previous, "previous", proxy_name)
     )
 
 
 def _format_cognitive_block(particle: Particle, proxy_name: str) -> str:
-    curr = particle.current
-    pbest = particle.pbest
-    diff_str = format_comparison_diff(curr.arch_str, pbest.arch_str, ref_name="pbest")
-    proxy_delta = curr.proxy_score - pbest.proxy_score
     return (
-        f"  - pbest Encoding: `{pbest.arch_str}`\n"
-        f"  - Encoding Difference Between Current Particle and pbest:\n"
-        + "\n".join(f"    {line}" for line in diff_str.splitlines())
-        + "\n"
-        f"  - Proxy Performance ({proxy_name}) Comparison: pbest = {format_proxy_score(pbest.proxy_score)}, "
-        f"current = {format_proxy_score(curr.proxy_score)} (current - pbest = {proxy_delta:+.6f})\n"
-        f"  - True Performance (Validation Accuracy) Comparison: pbest = {format_optional_acc(pbest.true_val_acc)}, "
-        f"current = {format_optional_acc(curr.true_val_acc)}"
+        f"  - pbest Encoding: `{particle.pbest.arch_str}`\n"
+        + _format_comparison(particle.current, particle.pbest, "pbest", proxy_name)
     )
 
 
 def _format_social_block(particle: Particle, gbest: ArchSnapshot, proxy_name: str) -> str:
-    curr = particle.current
-    diff_str = format_comparison_diff(curr.arch_str, gbest.arch_str, ref_name="gbest")
-    proxy_delta = curr.proxy_score - gbest.proxy_score
     return (
         f"  - gbest Encoding: `{gbest.arch_str}`\n"
-        f"  - Encoding Difference Between Current Particle and gbest:\n"
-        + "\n".join(f"    {line}" for line in diff_str.splitlines())
-        + "\n"
-        f"  - Proxy Performance ({proxy_name}) Comparison: gbest = {format_proxy_score(gbest.proxy_score)}, "
-        f"current = {format_proxy_score(curr.proxy_score)} (current - gbest = {proxy_delta:+.6f})\n"
-        f"  - True Performance (Validation Accuracy) Comparison: gbest = {format_optional_acc(gbest.true_val_acc)}, "
-        f"current = {format_optional_acc(curr.true_val_acc)}"
+        + _format_comparison(particle.current, gbest, "gbest", proxy_name)
     )
 
 
@@ -130,7 +126,7 @@ def build_pso_batch_prompt(
         "You are a senior Deep Learning Architect and Neural Architecture Search (NAS) expert "
         "specializing in cell-based convolutional network topology design, zero-cost proxy analysis, "
         "and Particle Swarm Optimization (PSO). Within a directed acyclic graph (DAG) cell search space, "
-        "you excel at synthesizing each particle's historical modification trajectory (Inertia), "
+        "you excel at synthesizing each particle's previous evaluations (Inertia), "
         "its personal historical best architecture (Cognitive / `pbest`), and the swarm's global best "
         "architecture (Social / `gbest`) to diagnose feature-flow and gradient-propagation bottlenecks "
         "and propose high-yield architectural refinements."
@@ -192,10 +188,8 @@ def build_pso_batch_prompt(
         "## 3. Chain-of-Thought Workflow\n"
         f"Current search progress: Iteration `{iteration}/{max_iters}`. For **every particle** in the mini-batch below, "
         "reason systematically through the following four steps:\n"
-        "1. **Inertia Review (Previous Modification Log)**: Examine the particle's modification log from the last round. "
-        "Compare the proxy score and true validation accuracy (if available) before and after the previous edit, and "
-        "evaluate whether the stated rationale succeeded. Retain or build upon beneficial operator transitions, and "
-        "flag edits that degraded performance.\n"
+        "1. **Inertia Review**: When available, compare the current evaluated encoding with the previous "
+        "iteration's original encoding edge by edge. Review the proxy score difference and available validation accuracies.\n"
         "2. **Cognitive Reflection (`pbest` Comparison)**: Inspect the edge-by-edge differences and performance gap "
         "between the particle's current encoding and its personal best `pbest`. If the current architecture underperforms "
         "`pbest`, identify and revert counterproductive or harmful edits (e.g., removing critical residual shortcuts or "
@@ -240,7 +234,7 @@ def build_pso_batch_prompt(
             f"  - Edge Operators Breakdown: `{edge_desc}`\n"
             f"  - Current Proxy Performance ({proxy_name}): {format_proxy_score(p.current.proxy_score)}\n"
             f"  - Current True Performance (Validation Accuracy): {format_optional_acc(p.current.true_val_acc)}\n"
-            f"- **[Inertia] (Previous Iteration Modification Log)**:\n"
+            f"- **[Inertia] (Comparison Between Current Encoding and Previous Original Encoding)**:\n"
             f"{_format_inertia_block(p.inertia, proxy_name=proxy_name)}\n"
             f"- **[Cognitive] (Comparison Between Current Encoding and Personal Best `pbest`)**:\n"
             f"{_format_cognitive_block(p, proxy_name=proxy_name)}\n"
