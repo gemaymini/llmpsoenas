@@ -15,11 +15,11 @@
    - **认知（Cognitive）**：当前编码与 `pbest` 的逐边算子差异及代理/真实性能对比；
    - **社会（Social）**：当前编码与 `gbest` 的逐边算子差异及代理/真实性能对比；
    - 默认调用 `model="deepseek-v4.1-flash"`，`api_base="https://token0001.com/v1"`，开启低强度思考模式 `thinking={"type": "enabled"}` + `reasoning_effort="low"`（也可传 `--no-thinking` 切换为非思考极速模式）。
-4. **代理归档去重、预算感知保底查询与带 Warmup 的早停**：
-   - 维护 `evaluated_proxy_archive` 对所有已计算过代理指标的编码去重随机变异，避免局部平台处对低分 1-hop 邻居重复空转并自动解锁 2-hop 跨谷变异；
-   - 默认总真实查询预算 `--max-true-queries 100`（`--budget 100`），每轮按剩余预算与剩余轮数动态计算参考值 `budget_per_iter`：若通过 `pbest` 代理门控的粒子数 `k < budget_per_iter`，自动对当轮未查询候选中代理指标排名前 `budget_per_iter - k` 的个体保底查询真实精度（若 `k > budget_per_iter` 则仍查询全部 `k` 个通过门控个体；早停时无需强行用完预算）；
-   - 搜索过程仅查询验证集真实精度（严防测试集泄漏），搜索结束后对最佳验证集个体查询一次测试集真实精度作为最终结果；
-   - 前 `k` 轮 `warmup` 不计入早停耐心轮数。
+4. **分粒子去重、每轮保底查询与早停补查**
+   - `queried_val_archive` 保存已查验证集精度的架构，`evaluated_proxy_archive` 保存本次搜索的全部代理分。两者的差集构成 `proxy_only_archive`。同一架构未通过某个粒子的门槛时，其他粒子仍可复用代理分，只要优于自己的 `pbest` 就能触发真实查询。随机变异会跳过已真实查询的架构和已知无法通过当前粒子门槛的邻居，保留从 1 跳扩展到 2 跳的能力。
+   - 总预算默认是 100 个不同架构的验证集查询（`--max-true-queries 100`，含初始化）。每轮按剩余预算与剩余轮数计算参考值 `budget_per_iter`。通过门槛的候选在总预算内全部查询，数量不足时按代理分从当轮未查询候选中补足。
+   - 预热轮次不计入早停耐心轮数。触发早停后停止调用 LLM，从仅有代理分的候选中无放回抽样，用完剩余预算。抽样权重为**代理分排名 × 最小汉明距离**。排名从最差的 1 开始，同分同排名。距离按 6 条边中算子不同的数量计算，参照集合包含已真实查询和本次已抽中的架构。候选不足时，随机生成未见过的架构并先计算代理分。预算设为 0 或负数时关闭总量限制和早停补查。
+   - 补查次数记入最后一轮的 `num_archive_queries_this_iter` 和该轮查询总数，早停判定保留补查前的状态。所有验证查询结束后，只对验证集最优架构查询一次测试集精度。
 
 ## 快速使用
 
@@ -76,8 +76,8 @@ python main.py \
 # 1) 单次或多随机种子实验中途断网/中断后，原地无缝恢复（自动继承原实验配置，在多 seed 模式下自动跳过已完成的 seed 并从中断的 mini-batch 继续）：
 python main.py --resume outputs/cifar10_baseline
 
-# 2) 基于已跑完的日志调大最大轮数或早停耐心值继续搜索（也可通过 --output-dir 输出到新目录而不覆盖原目录）：
-python main.py --resume outputs/cifar10_run1 --max-iters 30 --patience 6
+# 2) 已用完原预算时，调大预算和轮数或耐心值继续搜索（可用 --output-dir 指定新目录）：
+python main.py --resume outputs/cifar10_run1 --max-iters 30 --patience 6 --max-true-queries 150
 
 # 3) 集群/脚本无人值守模式（若目录已有日志则自动恢复，否则从头开始新搜索）：
 python main.py ... --output-dir outputs/cifar10_baseline --resume-if-exists

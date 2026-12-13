@@ -28,7 +28,7 @@ from llm_pso_nas.config import (
     resolve_llm_api_key,
 )
 from llm_pso_nas.llm.client import BaseLLMClient, LLMResponse, MockLLMClient, OpenAILLMClient
-from llm_pso_nas.llm.prompt import build_pso_batch_prompt, parse_llm_batch_proposals
+from llm_pso_nas.llm.prompt import ParticleProposal, build_pso_batch_prompt, parse_llm_batch_proposals
 from llm_pso_nas.optimizer import LLMPSONASOptimizer
 from llm_pso_nas.proxies import BaseProxyEvaluator, build_proxy_evaluator, register_proxy
 from llm_pso_nas.search_space import (
@@ -108,6 +108,69 @@ class TestNASBench201Space(unittest.TestCase):
 
 
 class TestLLMClientAndPrompt(unittest.TestCase):
+    def test_batch_repairs_json_and_operator_without_retry(self) -> None:
+        opt = LLMPSONASOptimizer(
+            ExperimentConfig(pso=PSOConfig(num_particles=2)),
+            FlatProxyEvaluator(), MockNASBench201Evaluator(), MockLLMClient(),
+            save_llm_traces=False,
+        )
+        opt._initialize_swarm()
+        good = ops_to_arch_str(["skip_connect"] * 6)
+        target = ops_to_arch_str(["nor_conv_3x3"] + ["avg_pool_3x3"] * 5)
+        typo = target.replace("nor_conv_3x3", "or_conv_3x3")
+        reason = 'Keep ",}" and , ] and \\n literal.\r\nSecond line\nThird line'
+        raw_reason = json.dumps(reason).replace(r"\r\n", "\r\n").replace(r"\nThird", "\nThird")
+        malformed = (
+            '{"particles": [\n'
+            f'{{"particle_id": 1, "new_encoding": "{typo}", "reason": {raw_reason}, }},\n'
+            f'{{"particle_id": 0, "new_encoding": "{good}", "reason": "unchanged"}},\n'
+            '], }'
+        )
+        for template in ("{}", "Answer:\n```json\n{}\n```", "Result: {} End."):
+            response = LLMResponse(content=template.format(malformed))
+            with self.subTest(template=template), patch.object(
+                opt.llm, "generate", return_value=response
+            ) as generate, self.assertLogs("llm_pso_nas", level="WARNING"):
+                proposals = opt._request_batch_proposals(opt.particles, iteration=1, batch_idx=0)
+                generate.assert_called_once()
+                self.assertEqual(proposals[0], ParticleProposal(0, good, "unchanged"))
+                self.assertEqual(proposals[1], ParticleProposal(1, target, reason))
+
+    def test_ambiguous_operator_preserves_original_edge_and_checks_topology(self) -> None:
+        from llm_pso_nas.particle import ArchSnapshot, Particle
+
+        current = ArchSnapshot(ops_to_arch_str(["skip_connect"] * 6), 1.0)
+        particle = Particle(7, current, current)
+        target = ops_to_arch_str(["none"] * 5 + ["skip_connect"])
+        ambiguous = target.replace("skip_connect", "nor_conv_3x1")
+        with self.assertLogs("llm_pso_nas", level="WARNING") as logs:
+            proposals = parse_llm_batch_proposals(
+                json.dumps([{"particle_id": 7, "new_encoding": ambiguous}]), [particle]
+            )
+        self.assertEqual(proposals[7].new_arch, target)
+        self.assertIn("restored original", logs.output[0])
+        with self.assertRaisesRegex(ValueError, "particle_id=7"):
+            parse_llm_batch_proposals(
+                json.dumps([{"particle_id": 7, "new_encoding": ambiguous.replace("~2", "~1")}]),
+                [particle],
+            )
+
+    def test_request_retries_warn_before_backoff(self) -> None:
+        cfg = LLMConfig(api_key="test-key")
+        self.assertEqual(cfg.timeout, 100.0)
+        client = OpenAILLMClient(cfg)
+        client._sdk_client = None
+        outcomes = [TimeoutError(), RuntimeError("HTTP 503"), LLMResponse(content="ok")]
+        with patch.object(client, "_call_via_urllib", side_effect=outcomes), patch(
+            "llm_pso_nas.llm.client.time.sleep"
+        ) as sleep, self.assertLogs("llm_pso_nas", level="WARNING") as logs:
+            self.assertEqual(client.generate("hello").content, "ok")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.0, 2.0])
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("attempt 1/3, TimeoutError", logs.output[0])
+        self.assertIn("HTTP 503", logs.output[1])
+        self.assertIn("retrying in 2.0s", logs.output[1])
+
     def test_openai_payload_has_low_reasoning_effort(self) -> None:
         cfg = LLMConfig(
             model="gpt-6.1-sol",
@@ -143,6 +206,7 @@ class TestLLMClientAndPrompt(unittest.TestCase):
                 return json.dumps(body).encode("utf-8")
 
         def fake_urlopen(req, timeout=0):
+            captured_req["timeout"] = timeout
             captured_req["url"] = req.full_url
             captured_req["headers"] = dict(req.header_items())
             captured_req["json"] = json.loads(req.data.decode("utf-8"))
@@ -151,6 +215,7 @@ class TestLLMClientAndPrompt(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             resp = client.generate("hello")
 
+        self.assertEqual(captured_req["timeout"], 100.0)
         self.assertEqual(captured_req["url"], "https://token0001.com/v1/chat/completions")
         self.assertEqual(captured_req["json"]["model"], "gpt-6.1-sol")
         self.assertEqual(captured_req["json"]["reasoning_effort"], "low")
@@ -705,6 +770,59 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 msg="Expected evaluated_proxy_archive to exhaust 1-hop neighbors and unlock 2-hop mutations!",
             )
 
+    def test_proxy_only_proposal_can_pass_another_particles_gate(self) -> None:
+        initial = [ops_to_arch_str([op] * 6) for op in NAS_BENCH_201_OPS[1:4]]
+        shared = ops_to_arch_str(["avg_pool_3x3"] * 6)
+        scores = {initial[0]: 100.0, initial[1]: 10.0, initial[2]: 10.0, shared: 50.0}
+        proposals = {i: ParticleProposal(i, shared, "Shared candidate") for i in range(3)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = ExperimentConfig(pso=PSOConfig(
+                num_particles=3, max_iters=1, max_true_queries=None,
+                gbest_update_mode="per_iteration", output_dir=tmpdir,
+            ))
+            proxy = FlatProxyEvaluator()  # cache disabled
+            bench = MockNASBench201Evaluator()
+            opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient())
+            with (
+                patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=initial),
+                patch.object(opt, "_request_batch_proposals", return_value=proposals),
+                patch.object(proxy, "_compute_score", side_effect=lambda a: scores.get(a, 0.0)) as score,
+                patch.object(bench, "_query_validation_impl", side_effect=lambda a: 95 if a == shared else 80),
+            ):
+                result = opt.run()
+            self.assertEqual(sum(c.args == (shared,) for c in score.call_args_list), 1)
+            self.assertEqual(bench.total_val_query_calls, 4)
+            self.assertEqual(result.history[0].num_true_queries_this_iter, 1)
+            self.assertEqual(result.best_arch, shared)
+            first, second, third = result.final_particles
+            self.assertEqual(first.current.true_val_acc, 95)
+            self.assertEqual(second.pbest.arch_str, shared)
+            self.assertFalse(second.inertia.was_dedup_mutated)
+            self.assertTrue(third.inertia.was_dedup_mutated)
+            self.assertEqual(set(opt.proxy_only_archive), {third.current.arch_str})
+
+    def test_proxy_only_sampling_uses_rank_and_updates_nearest_distance(self) -> None:
+        class LossProxy(FlatProxyEvaluator):
+            @property
+            def higher_is_better(self) -> bool:
+                return False
+
+        ref = ops_to_arch_str(["skip_connect"] * 6)
+        far = ops_to_arch_str(["nor_conv_3x3"] * 6)
+        similar = ops_to_arch_str(["nor_conv_3x3"] * 5 + ["skip_connect"])
+        near = ops_to_arch_str(["skip_connect"] * 5 + ["nor_conv_1x1"])
+        bench = MockNASBench201Evaluator()
+        bench.query_validation(ref)
+        opt = LLMPSONASOptimizer(ExperimentConfig(), LossProxy(), bench, MockLLMClient())
+        opt.evaluated_proxy_archive = {ref: 0.0, far: 1.0, similar: 1.0, near: 2.0}
+        with patch.object(opt.rng, "choices", side_effect=[[far], [near]]) as draws:
+            self.assertEqual(opt._sample_proxy_only(2), [far, near])
+        first, second = draws.call_args_list
+        self.assertEqual(first.args[0], [far, similar, near])
+        self.assertEqual(first.kwargs["weights"], [12, 10, 1])
+        self.assertEqual(second.args[0], [similar, near])
+        self.assertEqual(second.kwargs["weights"], [2, 1])
+
     def test_budget_per_iter_fallback_queries_and_default_100_budget(self) -> None:
         # 1. Default max_true_queries is 100
         self.assertEqual(PSOConfig().max_true_queries, 100)
@@ -810,7 +928,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(p0.pbest.true_val_acc, 96.5)
 
         # 3. When k > budget_per_iter, all k gate-passing particles are still queried;
-        #    and running full max_iters=15 with N=16 uses the full 100 budget, while early stopping can stop below 100.
+        #    both full and early-stopped runs use the full 100 budget.
         class RisingProxy(BaseProxyEvaluator):
             def __init__(self) -> None:
                 super().__init__(use_cache=False)
@@ -880,7 +998,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(res_full.total_iterations_run, 15)
             self.assertEqual(res_full.total_unique_true_queries, 100)
 
-            # Early-stopped run (warmup=4, patience=2 -> stops at iter 6) finishes cleanly below 100 budget
+            # Stop LLM work at iter 6 and spend the remainder on historical proxy-only candidates.
             cfg_es_budget = ExperimentConfig(
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
@@ -894,16 +1012,27 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     output_dir=tmpdir_es,
                 ),
             )
-            res_es_budget = LLMPSONASOptimizer(
+            opt_es = LLMPSONASOptimizer(
                 cfg=cfg_es_budget,
                 proxy_evaluator=FlatProxyEvaluator(),
                 benchmark_evaluator=ConstantAccOracle(dataset="cifar10"),
                 llm_client=ScriptedDuplicateLLM(),
-            ).run()
+            )
+            res_es_budget = opt_es.run()
             self.assertEqual(res_es_budget.total_iterations_run, 6)
             self.assertIn("early_stopping", res_es_budget.stop_reason)
-            self.assertLess(res_es_budget.total_unique_true_queries, 100)
-            self.assertGreater(res_es_budget.total_unique_true_queries, 16)
+            self.assertEqual(res_es_budget.total_unique_true_queries, 100)
+            self.assertEqual(opt_es.benchmark.total_val_query_calls, 100)
+            self.assertEqual(opt_es.proxy.num_evaluations, 16 * 7)
+            self.assertEqual(len(opt_es.proxy_only_archive), 12)
+            self.assertEqual(len(opt_es.llm_traces), 12)
+            last = res_es_budget.history[-1]
+            self.assertGreater(last.num_archive_queries_this_iter, 16)
+            self.assertEqual(last.total_unique_true_queries, 100)
+            self.assertEqual(16 + sum(h.num_true_queries_this_iter for h in res_es_budget.history), 100)
+            ckpt = json.loads((Path(tmpdir_es) / "checkpoint.json").read_text())
+            self.assertEqual(ckpt["queried_val_archive"], opt_es.benchmark.queried_val_archive)
+            self.assertEqual(ckpt["history"][-1]["total_unique_true_queries"], 100)
 
     def test_prompt_includes_dataset_input_resolutions_without_benchmark_leak(self) -> None:
         from llm_pso_nas.particle import ArchSnapshot, Particle
@@ -1157,6 +1286,48 @@ class FaultInjectedMockLLMClient(MockLLMClient):
 
 
 class TestSearchResume(unittest.TestCase):
+    def test_resume_early_stop_fills_small_pool_and_reselects_best(self) -> None:
+        from main import _try_load_completed_terminal_seed
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            cfg = ExperimentConfig(pso=PSOConfig(
+                num_particles=4, max_iters=10, warmup_iters=0, early_stop_patience=1,
+                max_true_queries=None, avoid_disconnected=True, output_dir=tmpdir,
+            ))
+            original = LLMPSONASOptimizer(
+                cfg, FlatProxyEvaluator(), MockNASBench201Evaluator(), ScriptedDuplicateLLM()
+            )
+            result = original.run()
+            self.assertEqual(result.total_unique_true_queries, 4)
+            winner = result.final_particles[0].current.arch_str
+            self.assertIn(winner, original.proxy_only_archive)
+
+            cfg.pso.max_true_queries = 10
+            self.assertIsNone(_try_load_completed_terminal_seed(out, out, cfg, None))
+            bench = MockNASBench201Evaluator()
+            llm = ScriptedDuplicateLLM()
+            resumed = LLMPSONASOptimizer(cfg, FlatProxyEvaluator(), bench, llm)
+            with patch.object(
+                bench, "_query_validation_impl", side_effect=lambda a: 99 if a == winner else 50
+            ), patch.object(bench, "query_final_test", wraps=bench.query_final_test) as test:
+                filled = resumed.run(resume=True)
+                test.assert_called_once_with(winner)
+            self.assertFalse(llm.prompts_seen)
+            self.assertEqual(resumed.proxy.num_evaluations, 2)
+            self.assertEqual(bench.total_val_query_calls, 10)
+            self.assertTrue(all(has_active_path(a) for a in bench.queried_val_archive))
+            self.assertEqual(filled.gbest_snapshot.arch_str, winner)
+            self.assertEqual(filled.final_particles[0].pbest.arch_str, winner)
+            self.assertEqual(filled.final_particles[0].inertia.new_true_val_acc, 99)
+            self.assertEqual(filled.history[-1].gbest_val_acc, 99)
+            self.assertEqual(filled.history[-1].num_archive_queries_this_iter, 6)
+            self.assertEqual(filled.stop_reason, result.stop_reason)
+            self.assertIsNotNone(_try_load_completed_terminal_seed(out, out, cfg, None))
+            again = LLMPSONASOptimizer(cfg, FlatProxyEvaluator(), MockNASBench201Evaluator(), llm)
+            self.assertEqual(again.run(resume=True).to_dict(), filled.to_dict())
+            self.assertEqual(again.benchmark.total_val_query_calls, 10)
+
     @staticmethod
     def _strip_elapsed(result_dict: dict) -> dict:
         cleaned = json.loads(json.dumps(result_dict))

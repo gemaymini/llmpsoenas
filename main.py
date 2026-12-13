@@ -177,7 +177,8 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         default=_d(100),
         help=(
             "Total unique true validation query budget across initialization and search "
-            "(default: 100; pass 0 or negative for unlimited; early stopping may finish below budget)"
+            "(default: 100; pass 0 or negative for unlimited). Early stopping spends the "
+            "remaining budget on proxy-ranked, diverse candidates."
         ),
     )
     parser.add_argument(
@@ -535,6 +536,14 @@ def _try_load_completed_terminal_seed(
         previous_stop_reason=prev_result.stop_reason,
     )
     if terminal_reason is None:
+        return None
+    limit = run_exp_cfg.pso.max_true_queries
+    if (
+        terminal_reason.startswith("early_stopping")
+        and limit is not None
+        and prev_result.total_unique_true_queries < limit
+    ):
+        # Older completed runs or an increased budget still need validation before final testing.
         return None
 
     if seed_source_dir.resolve() != seed_out_dir.resolve():

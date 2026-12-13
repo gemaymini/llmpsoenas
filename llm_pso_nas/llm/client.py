@@ -195,6 +195,11 @@ class OpenAILLMClient(BaseLLMClient):
                 if attempt >= self.cfg.max_retries:
                     break
                 sleep_s = self.cfg.retry_backoff ** (attempt - 1)
+                logger.warning(
+                    "LLM request failed (model=%s, attempt %d/%d, %s%s), retrying in %.1fs",
+                    self.cfg.model, attempt, self.cfg.max_retries, type(exc).__name__,
+                    f", HTTP {status_code}" if status_code is not None else "", sleep_s,
+                )
                 time.sleep(sleep_s)
 
         status_code = _extract_http_status_code(last_err) if last_err is not None else None
@@ -294,6 +299,7 @@ class OpenAILLMClient(BaseLLMClient):
                 else:
                     raw = self._sdk_client.chat.completions.create(**kwargs)
             except TypeError:
+                logger.warning("SDK rejected chat arguments, retrying with extra_body")
                 extra_body = {"reasoning_effort": oa_effort} if oa_effort else None
                 raw = self._sdk_client.chat.completions.create(extra_body=extra_body, **kwargs)
 

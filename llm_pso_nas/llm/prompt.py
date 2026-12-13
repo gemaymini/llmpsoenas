@@ -12,8 +12,10 @@ Implements the exact 6-section dynamic PSO prompt framework in English:
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
+from difflib import get_close_matches
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..config import DATASET_DEFAULT_RESOLUTION, DATASET_NUM_CLASSES
@@ -25,11 +27,15 @@ from ..particle import (
     format_proxy_score,
 )
 from ..search_space.nasbench201 import (
+    NAS_BENCH_201_OPS,
     NASBench201Space,
+    arch_str_to_ops,
     extract_arch_str_from_text,
     format_comparison_diff,
     normalize_arch_str,
 )
+
+logger = logging.getLogger("llm_pso_nas")
 
 
 @dataclass
@@ -272,43 +278,72 @@ def build_pso_batch_prompt(
 
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)```", flags=re.DOTALL | re.IGNORECASE)
+# Consume entire quoted strings first so punctuation in explanations stays intact.
+_JSON_CLEANUP_RE = re.compile(r'"(?:[^"\\]|\\.)*"|,\s*([}\]])', re.DOTALL)
+
+
+def _clean_json_token(match: re.Match[str]) -> str:
+    if match[1] is not None:
+        return match[1]
+    return match[0].replace("\r", r"\r").replace("\n", r"\n")
 
 
 def _extract_json_object(raw_text: str) -> Any:
     """Extract parsed JSON payload from raw LLM response text."""
     text = raw_text.strip()
-    # 1. Direct JSON parse
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         pass
 
-    # 2. Markdown fenced JSON block
-    for match in _FENCED_JSON_RE.finditer(text):
-        candidate = match.group(1).strip()
+    candidates = [text]
+    candidates.extend(m[1].strip() for m in _FENCED_JSON_RE.finditer(text))
+    for opening, closing in (("{", "}"), ("[", "]")):
+        start, end = text.find(opening), text.rfind(closing)
+        if 0 <= start < end:
+            candidates.append(text[start : end + 1])
+
+    for candidate in dict.fromkeys(candidates):
         try:
-            return json.loads(candidate)
+            return json.loads(_JSON_CLEANUP_RE.sub(_clean_json_token, candidate))
         except json.JSONDecodeError:
             continue
 
-    # 3. Balanced outermost `{...}` or `[...]` slice
-    first_brace = text.find("{")
-    last_brace = text.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        try:
-            return json.loads(text[first_brace : last_brace + 1])
-        except json.JSONDecodeError:
-            pass
-
-    first_bracket = text.find("[")
-    last_bracket = text.rfind("]")
-    if first_bracket != -1 and last_bracket > first_bracket:
-        try:
-            return json.loads(text[first_bracket : last_bracket + 1])
-        except json.JSONDecodeError:
-            pass
-
     raise ValueError(f"Unable to parse JSON object from LLM response:\n{raw_text[:1000]}")
+
+
+def _repair_operator_typo(encoding: str, particle: Particle) -> Optional[str]:
+    """Repair operator names while leaving all edge sources and delimiters intact."""
+    text = re.sub(r"\s+", "", encoding)
+    tokens = list(re.finditer(r"(?<=\|)[^|~]+(?=~[0-2]\|)", text))
+    bad = [(i, m) for i, m in enumerate(tokens) if m[0] not in NAS_BENCH_201_OPS]
+    if len(tokens) != 6 or not bad:
+        return None
+
+    changes = []
+    # Work right to left so replacing a token never shifts the next match.
+    for index, token in reversed(bad):
+        name = token[0].lower().replace("-", "_").replace("×", "x")
+        # One wrong character in the short operator "none" gives a ratio of 0.75.
+        cutoff = 0.75 if len(name) <= 4 else 0.85
+        matches = get_close_matches(name, NAS_BENCH_201_OPS, n=2, cutoff=cutoff)
+        if len(matches) == 1:
+            replacement = matches[0]
+            action = "corrected"
+        elif len(bad) == 1:
+            # Never guess a kernel size for an ambiguous spelling such as 3x1.
+            replacement = arch_str_to_ops(particle.current.arch_str)[index]
+            action = "restored original"
+        else:
+            return None
+        text = text[:token.start()] + replacement + text[token.end():]
+        changes.append(f"edge {index} {action} {token[0]!r} -> {replacement}")
+    try:
+        arch = normalize_arch_str(text)
+    except ValueError:
+        return None
+    logger.warning("Particle %d operator repair: %s", particle.particle_id, ", ".join(changes))
+    return arch
 
 
 def parse_llm_batch_proposals(
@@ -317,8 +352,7 @@ def parse_llm_batch_proposals(
 ) -> Dict[int, ParticleProposal]:
     """Parse and validate LLM output into `{particle_id: ParticleProposal}` for the batch.
 
-    Raises `ValueError` if JSON cannot be extracted; individual malformed encodings are
-    repaired via regex extraction if present or raise descriptive validation errors.
+    Recover local formatting and operator errors before requesting a new batch.
     """
     parsed = _extract_json_object(raw_text)
     if isinstance(parsed, dict):
@@ -337,7 +371,8 @@ def parse_llm_batch_proposals(
     if not isinstance(items, list):
         raise ValueError("'particles' field in LLM output must be a JSON array.")
 
-    expected_ids = [p.particle_id for p in batch_particles]
+    by_id = {p.particle_id: p for p in batch_particles}
+    expected_ids = list(by_id)
     proposals: Dict[int, ParticleProposal] = {}
 
     for idx, entry in enumerate(items):
@@ -353,9 +388,11 @@ def parse_llm_batch_proposals(
         try:
             norm_arch = normalize_arch_str(raw_enc)
         except ValueError:
-            recovered = extract_arch_str_from_text(raw_enc) or extract_arch_str_from_text(
-                json.dumps(entry, ensure_ascii=False)
-            )
+            recovered = extract_arch_str_from_text(raw_enc)
+            if recovered is None and pid in by_id:
+                recovered = _repair_operator_typo(raw_enc, by_id[pid])
+            if recovered is None:
+                recovered = extract_arch_str_from_text(json.dumps(entry, ensure_ascii=False))
             if recovered is None:
                 raise ValueError(
                     f"Invalid NAS-Bench-201 encoding for particle_id={pid}: '{raw_enc}'"

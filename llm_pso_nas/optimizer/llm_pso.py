@@ -23,11 +23,13 @@ from ..llm.prompt import (
 )
 from ..proxies.base import BaseProxyEvaluator
 from ..search_space.nasbench201 import (
+    EDGES,
     NAS_BENCH_201_OPS,
     arch_str_to_ops,
     mutate_until_unique,
     normalize_arch_str,
     ops_to_arch_str,
+    sample_random_arch,
     sample_unique_population,
 )
 from ..particle import (
@@ -153,6 +155,8 @@ def check_terminal_stop_reason(
         pso_cfg.max_true_queries is not None
         and num_unique_queries >= pso_cfg.max_true_queries
     ):
+        if previous_stop_reason and previous_stop_reason.startswith("early_stopping"):
+            return previous_stop_reason
         return f"reached_max_true_queries ({pso_cfg.max_true_queries})"
 
     no_improve = recompute_no_improve_counter(history, pso_cfg.warmup_iters)
@@ -192,6 +196,7 @@ class IterationSummary:
     elapsed_sec: float
     ref_budget_this_iter: int = 0
     num_fallback_queries_this_iter: int = 0
+    num_archive_queries_this_iter: int = 0
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "IterationSummary":
@@ -212,6 +217,7 @@ class IterationSummary:
             num_fallback_queries_this_iter=int(
                 data.get("num_fallback_queries_this_iter", 0)
             ),
+            num_archive_queries_this_iter=int(data.get("num_archive_queries_this_iter", 0)),
         )
 
 
@@ -340,9 +346,41 @@ class LLMPSONASOptimizer:
         self.gbest: Optional[ArchSnapshot] = None
         self.history: List[IterationSummary] = []
         self.llm_traces: List[Dict[str, Any]] = []
-        # Per-run archive of all encodings whose proxy metric has been evaluated (prevents 1-hop dedup deadlock)
+        # Per-run scores, including promoted candidates. The evaluator cache can span seeds.
         self.evaluated_proxy_archive: Dict[str, float] = {}
         self.cumulative_elapsed_sec: float = 0.0
+
+    @property
+    def proxy_only_archive(self) -> Dict[str, float]:
+        """Derive the unqueried pool from the two persisted archives, including on resume."""
+        return {
+            arch: score for arch, score in self.evaluated_proxy_archive.items()
+            if arch not in self.benchmark.queried_val_archive
+        }
+
+    def _resolve_proposal(self, arch: str, pbest_score: float) -> tuple[str, float]:
+        """Reuse an unqueried score when it passes this particle's gate."""
+        queried = self.benchmark.queried_val_archive
+        scores = self.evaluated_proxy_archive
+        if arch in queried or (
+            arch in scores and not self.proxy.is_better(scores[arch], pbest_score)
+        ):
+            # Skip known failures for this particle so mutation can still reach 2-hop
+            # neighbors. Another particle may accept the same 1-hop neighbor.
+            forbidden = set(queried)
+            forbidden.update(
+                key for key, score in scores.items()
+                if not self.proxy.is_better(score, pbest_score)
+            )
+            arch, _ = mutate_until_unique(
+                arch_str=arch,
+                forbidden=forbidden,
+                rng=self.rng,
+                avoid_disconnected=self.cfg.pso.avoid_disconnected,
+            )
+        if arch not in scores:
+            scores[arch] = self.proxy.evaluate(arch)
+        return arch, scores[arch]
 
     def _is_true_better(self, cand: ArchSnapshot, ref: ArchSnapshot) -> bool:
         """Compare two true-evaluated snapshots primarily by true validation accuracy,
@@ -490,6 +528,102 @@ class LLMPSONASOptimizer:
         limit = self.cfg.pso.max_true_queries
         return limit is not None and self.benchmark.num_unique_queries >= limit
 
+    def _sample_proxy_only(self, count: int) -> List[str]:
+        """Sample without replacement by proxy rank times nearest Hamming distance."""
+        pool = self.proxy_only_archive
+        if len(pool) <= count:
+            return list(pool)
+
+        # Rank from worst to best to handle both loss and score metrics, ties and
+        # extreme disconnected-cell scores without depending on their units.
+        ordered = sorted(set(pool.values()), reverse=not self.proxy.higher_is_better)
+        rank = {score: i for i, score in enumerate(ordered, start=1)}
+        ops = {arch: arch_str_to_ops(arch) for arch in pool}
+        nearest = dict.fromkeys(pool, len(EDGES))
+
+        def add_reference(arch: str) -> None:
+            ref = arch_str_to_ops(arch)
+            for key, distance in nearest.items():
+                diff = sum(a != b for a, b in zip(ops[key], ref))
+                nearest[key] = min(distance, diff)
+
+        for arch in self.benchmark.queried_val_archive:
+            add_reference(arch)
+        selected = []
+        for _ in range(count):
+            weights = [rank[pool[key]] * dist for key, dist in nearest.items()]
+            chosen = self.rng.choices(list(nearest), weights=weights, k=1)[0]
+            selected.append(chosen)
+            del nearest[chosen]
+            add_reference(chosen)
+        return selected
+
+    def _sync_queried_particles(self) -> int:
+        """A different particle or a fallback query may have validated this position."""
+        updates = 0
+        queried = self.benchmark.queried_val_archive
+        for particle in self.particles:
+            current = particle.current
+            if current.true_val_acc is not None or current.arch_str not in queried:
+                continue
+            current.true_val_acc = queried[current.arch_str]
+            if particle.inertia is not None:
+                particle.inertia.new_true_val_acc = current.true_val_acc
+            if self._is_true_better(current, particle.pbest):
+                particle.pbest = dataclasses.replace(current)
+                updates += 1
+        return updates
+
+    def _fill_early_stop_budget(self) -> None:
+        """Finish validation before selecting the single test architecture, without more LLM calls."""
+        limit = self.cfg.pso.max_true_queries
+        if limit is None or self._budget_reached():
+            return
+        assert self.gbest is not None
+        started = time.monotonic()
+        remaining = limit - self.benchmark.num_unique_queries
+        selected = self._sample_proxy_only(remaining)
+        archived_count = len(selected)
+
+        # Very short runs may have seen fewer distinct cells than the budget.
+        if archived_count < remaining:
+            seen = set(self.evaluated_proxy_archive) | set(self.benchmark.queried_val_archive)
+            while len(selected) < remaining:
+                arch = sample_random_arch(
+                    rng=self.rng, exclude=seen,
+                    avoid_disconnected=self.cfg.pso.avoid_disconnected,
+                )
+                self.evaluated_proxy_archive[arch] = self.proxy.evaluate(arch)
+                seen.add(arch)
+                selected.append(arch)
+
+        for arch in selected:
+            val = self.benchmark.query_validation(arch)
+            candidate = ArchSnapshot(arch, self.evaluated_proxy_archive[arch], val)
+            if self._is_true_better(candidate, self.gbest):
+                self.gbest = candidate
+
+        # Attribute the extra queries to the final round without changing the
+        # improvement flag or patience counter that triggered early stopping.
+        updates = self._sync_queried_particles()
+        elapsed = time.monotonic() - started
+        self.cumulative_elapsed_sec += elapsed
+        if self.history:
+            last = self.history[-1]
+            last.num_archive_queries_this_iter += len(selected)
+            last.num_true_queries_this_iter += len(selected)
+            last.total_unique_true_queries = self.benchmark.num_unique_queries
+            last.num_pbest_updates_this_iter += updates
+            last.gbest_arch = self.gbest.arch_str
+            assert self.gbest.true_val_acc is not None
+            last.gbest_val_acc = self.gbest.true_val_acc
+            last.gbest_proxy_score = self.gbest.proxy_score
+            last.elapsed_sec = round(last.elapsed_sec + elapsed, 3)
+        logger.info(
+            "Early-stop validation | archived=%d | newly sampled=%d | total=%d",
+            archived_count, len(selected) - archived_count, self.benchmark.num_unique_queries,
+        )
+
     def _compute_iter_reference_budget(
         self,
         iteration: int,
@@ -501,8 +635,8 @@ class LLMPSONASOptimizer:
           `max_true_queries` budget if configured).
         - Otherwise, when `cfg.pso.max_true_queries` is set (default 100), evenly distributes
           the remaining query budget across remaining iterations up to `max_iters` via
-          `ceil(remaining_budget / remaining_iters)` so full-length runs utilize the budget
-          smoothly while early-stopped runs can finish without exhausting it.
+          `ceil(remaining_budget / remaining_iters)`. Early stopping spends the remainder
+          on the proxy-only archive.
         """
         max_q = self.cfg.pso.max_true_queries
         if self.cfg.pso.budget_per_iter is not None:
@@ -1006,27 +1140,13 @@ class LLMPSONASOptimizer:
                     llm_arch = proposal.new_arch
                     llm_reason = proposal.reason
 
-                    # Deduplicate against all encodings already evaluated by proxy or true oracle
-                    # to eliminate 1-hop repetition deadlocks and unlock 2-hop valley crossing
-                    forbidden_set = set(self.evaluated_proxy_archive.keys()) | set(
-                        self.benchmark.queried_val_archive.keys()
+                    final_arch, new_proxy_score = self._resolve_proposal(
+                        llm_arch, particle.pbest.proxy_score
                     )
-                    if llm_arch in forbidden_set:
-                        final_arch, _ = mutate_until_unique(
-                            arch_str=llm_arch,
-                            forbidden=forbidden_set,
-                            rng=self.rng,
-                            avoid_disconnected=self.cfg.pso.avoid_disconnected,
-                        )
-                        was_dedup_mutated = True
+                    was_dedup_mutated = final_arch != llm_arch
+                    if was_dedup_mutated:
                         num_dedup_iter += 1
-                    else:
-                        final_arch = llm_arch
-                        was_dedup_mutated = False
 
-                    # Step 3.2: Evaluate proxy metric, record in proxy archive, and check pbest gate
-                    new_proxy_score = self.proxy.evaluate(final_arch)
-                    self.evaluated_proxy_archive[final_arch] = new_proxy_score
                     new_true_val_acc: Optional[float] = None
 
                     if self.proxy.is_better(new_proxy_score, particle.pbest.proxy_score):
@@ -1152,22 +1272,11 @@ class LLMPSONASOptimizer:
                     num_queries_iter += 1
                     num_fallback_queries_iter += 1
 
-                    particle.current.true_val_acc = fallback_val_acc
-                    if particle.inertia is not None:
-                        particle.inertia.new_true_val_acc = fallback_val_acc
-
                     queried_snap = ArchSnapshot(
                         arch_str=cand_arch,
                         proxy_score=cand_proxy_score,
                         true_val_acc=fallback_val_acc,
                     )
-                    if self._is_true_better(queried_snap, particle.pbest):
-                        particle.pbest = ArchSnapshot(
-                            arch_str=cand_arch,
-                            proxy_score=cand_proxy_score,
-                            true_val_acc=fallback_val_acc,
-                        )
-                        num_pbest_updates_iter += 1
 
                     if self.cfg.pso.gbest_update_mode == "per_batch":
                         if self._is_true_better(queried_snap, self.gbest):
@@ -1178,6 +1287,8 @@ class LLMPSONASOptimizer:
                             )
                     else:
                         pending_gbest_candidates.append(queried_snap)
+
+            num_pbest_updates_iter += self._sync_queried_particles()
 
             # Synchronous gbest update option
             if self.cfg.pso.gbest_update_mode == "per_iteration":
@@ -1280,6 +1391,9 @@ class LLMPSONASOptimizer:
                         f"reached_max_true_queries ({self.cfg.pso.max_true_queries})"
                     )
                 break
+
+        if stop_reason.startswith("early_stopping"):
+            self._fill_early_stop_budget()
 
         # Step 4: Select architecture with highest validation true accuracy and query final test accuracy
         best_arch = self.gbest.arch_str

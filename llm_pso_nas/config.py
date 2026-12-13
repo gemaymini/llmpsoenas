@@ -94,7 +94,7 @@ class LLMConfig:
     thinking: Optional[bool] = None
     # Endpoint style: "chat_completions" (/v1/chat/completions) or "responses" (/v1/responses)
     api_mode: Literal["chat_completions", "responses"] = "chat_completions"
-    timeout: float = 300.0
+    timeout: float = 100.0
     max_retries: int = 3
     retry_backoff: float = 2.0
     max_completion_tokens: Optional[int] = None
@@ -177,7 +177,7 @@ class PSOConfig:
     early_stop_patience: int = 3
     early_stop_min_delta: float = 1e-6
     # Total budget of unique true performance queries across init + search (default: 100; None/<=0 = unlimited).
-    # Early stopping may terminate cleanly before exhausting this budget.
+    # Early stopping spends any remaining finite budget before final testing.
     max_true_queries: Optional[int] = 100
     # Optional explicit per-iteration reference query target; if None and max_true_queries is set,
     # dynamically computed each iteration as ceil(remaining_budget / remaining_iters).
