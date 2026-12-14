@@ -509,9 +509,9 @@ class MockLLMClient(BaseLLMClient):
             proposals.append(
                 {
                     "particle_id": pid,
-                    "new_encoding": new_arch,
-                    "changed_edges": [s.strip() for s in diff_summary.split(";")],
                     "reason": f"Operator changes: {diff_summary}. Rationale: " + "; ".join(reasons) + ".",
+                    "changed_edges": [s.strip() for s in diff_summary.split(";")],
+                    "new_encoding": new_arch,
                 }
             )
 

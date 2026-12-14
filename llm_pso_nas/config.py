@@ -168,9 +168,9 @@ class BenchmarkConfig:
 class PSOConfig:
     """Configuration for the LLM-assisted PSO algorithm."""
 
-    num_particles: int = 16
-    llm_batch_size: int = 4
-    max_iters: int = 15
+    num_particles: int = 10
+    llm_batch_size: int = 2
+    max_iters: int = 20
     # Early stopping with k-round warmup (first warmup_iters rounds are excluded from patience counting)
     enable_early_stopping: bool = True
     warmup_iters: int = 10

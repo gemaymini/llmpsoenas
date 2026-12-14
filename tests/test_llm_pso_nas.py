@@ -939,6 +939,36 @@ class TestLLMPSOIntegration(unittest.TestCase):
         self.assertEqual(second.args[0], [similar, near])
         self.assertEqual(second.kwargs["weights"], [2, 1])
 
+    def test_reason_precedes_new_encoding_and_default_pso_config(self) -> None:
+        from llm_pso_nas.particle import ArchSnapshot, Particle
+        from main import _build_arg_parser
+
+        # 1. Default PSOConfig and CLI parser defaults
+        default_pso = PSOConfig()
+        self.assertEqual(default_pso.num_particles, 10)
+        self.assertEqual(default_pso.llm_batch_size, 2)
+        self.assertEqual(default_pso.max_iters, 20)
+        self.assertEqual(default_pso.warmup_iters, 10)
+        self.assertEqual(default_pso.early_stop_patience, 3)
+
+        cli_defaults = _build_arg_parser().parse_args([])
+        self.assertEqual(cli_defaults.num_particles, 10)
+        self.assertEqual(cli_defaults.llm_batch_size, 2)
+        self.assertEqual(cli_defaults.max_iters, 20)
+        self.assertEqual(cli_defaults.warmup_iters, 10)
+        self.assertEqual(cli_defaults.patience, 3)
+
+        # 2. Prompt JSON schema & MockLLMClient emit "reason" strictly before "new_encoding"
+        snap = ArchSnapshot(ops_to_arch_str(["nor_conv_3x3"] * 6), 50.0, 90.0)
+        prompt = build_pso_batch_prompt([Particle(0, snap, snap)], gbest=snap)
+        section_4 = prompt.split("## 4. Output Format Constraints")[1].split("## 5.")[0]
+        self.assertLess(section_4.index('"reason"'), section_4.index('"new_encoding"'))
+
+        mock_resp = MockLLMClient(seed=42).generate(prompt)
+        self.assertLess(mock_resp.content.index('"reason"'), mock_resp.content.index('"new_encoding"'))
+        parsed = parse_llm_batch_proposals(mock_resp.content, [Particle(0, snap, snap)])
+        self.assertIn(0, parsed)
+
     def test_budget_per_iter_fallback_queries_and_default_100_budget(self) -> None:
         # 1. Default max_true_queries is 100
         self.assertEqual(PSOConfig().max_true_queries, 100)

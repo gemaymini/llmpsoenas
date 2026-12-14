@@ -143,24 +143,24 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
 
     # PSO & early stopping parameters
     parser.add_argument(
-        "--num-particles", type=int, default=_d(12), help="Swarm population size N"
+        "--num-particles", type=int, default=_d(10), help="Swarm population size N"
     )
     parser.add_argument(
-        "--llm-batch-size", type=int, default=_d(4), help="Mini-batch size sent to LLM"
+        "--llm-batch-size", type=int, default=_d(2), help="Mini-batch size sent to LLM"
     )
     parser.add_argument(
-        "--max-iters", type=int, default=_d(30), help="Maximum PSO iterations"
+        "--max-iters", type=int, default=_d(20), help="Maximum PSO iterations"
     )
     parser.add_argument(
         "--warmup-iters",
         type=int,
-        default=_d(5),
+        default=_d(10),
         help="Warmup iterations k excluded from early-stopping patience count",
     )
     parser.add_argument(
         "--patience",
         type=int,
-        default=_d(8),
+        default=_d(3),
         help="Early-stopping patience rounds after warmup",
     )
     parser.add_argument(

@@ -54,10 +54,10 @@ python main.py \
   --benchmark-path ~/nas/NAS-Bench-201-v1_1-096897.acc_cache.pkl \
   --dataset cifar10 \
   --proxy zenscore \
-  --num-particles 16 \
-  --llm-batch-size 4 \
-  --max-iters 15 \
-  --warmup-iters 6 \
+  --num-particles 10 \
+  --llm-batch-size 2 \
+  --max-iters 20 \
+  --warmup-iters 10 \
   --patience 3 \
   --seed 42 \
   --num-runs 5 \

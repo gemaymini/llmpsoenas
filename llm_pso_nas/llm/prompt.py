@@ -99,7 +99,7 @@ def build_pso_batch_prompt(
     proxy_higher_is_better: bool = True,
     dataset: str = "cifar10",
     iteration: int = 1,
-    max_iters: int = 30,
+    max_iters: int = 20,
     show_nasbench201: bool = False,
     input_resolution: Optional[int] = None,
 ) -> str:
@@ -198,9 +198,10 @@ def build_pso_batch_prompt(
         "Extract effective topological motifs validated by `gbest` (such as how `0->3` skip connections cooperate with "
         "deep `nor_conv_3x3` / `nor_conv_1x1` extraction paths) and adapt them into the current particle, while preserving "
         "constructive diversity rather than blindly cloning `gbest` verbatim across all particles.\n"
-        "4. **Final Decision & Modification Log Synthesis**: Determine the refined 6 edge operators, verify syntactic validity "
-        "and Node `0 -> 3` connectivity, and write a complete, untruncated modification log explicitly stating which edges "
-        "changed operator types (`Edge (i->j): old_op -> new_op`) and why those changes were made based on Inertia, Cognitive, and Social cues."
+        "4. **Final Decision & Modification Log Synthesis**: First write a complete, untruncated modification log (`reason`) "
+        "explicitly stating which edges will change operator types (`Edge (i->j): old_op -> new_op`) and why those changes "
+        "were chosen based on Inertia, Cognitive, and Social cues, and then emit the refined 6-edge `new_encoding` "
+        "after verifying syntactic validity and Node `0 -> 3` connectivity."
     )
 
     section_4_format = (
@@ -211,14 +212,15 @@ def build_pso_batch_prompt(
         '  "particles": [\n'
         "    {\n"
         '      "particle_id": 0,\n'
-        '      "new_encoding": "|op_0_1~0|+|op_0_2~0|op_1_2~1|+|op_0_3~0|op_1_3~1|op_2_3~2|",\n'
-        '      "reason": "Explicitly list every modified edge (e.g., Edge (0->3): avg_pool_3x3 -> skip_connect; Edge (1->2): none -> nor_conv_3x3) and provide a complete, untruncated technical explanation of why these changes were chosen by referencing Inertia, Cognitive (pbest), and Social (gbest) evidence."\n'
+        '      "reason": "Explicitly list every modified edge (e.g., Edge (0->3): avg_pool_3x3 -> skip_connect; Edge (1->2): none -> nor_conv_3x3) and provide a complete, untruncated technical explanation of why these changes were chosen by referencing Inertia, Cognitive (pbest), and Social (gbest) evidence.",\n'
+        '      "new_encoding": "|op_0_1~0|+|op_0_2~0|op_1_2~1|+|op_0_3~0|op_1_3~1|op_2_3~2|"\n'
         "    }\n"
         "  ]\n"
         "}\n"
         "```\n"
         "Hard Constraints:\n"
         "- The `particles` array length must match the input mini-batch size exactly, with matching `particle_id` values;\n"
+        "- Keep the exact field order `particle_id` -> `reason` -> `new_encoding` for every particle so the full reasoning is completed before committing to `new_encoding`;\n"
         "- `new_encoding` must strictly follow `|...~0|+|...~0|...~1|+|...~0|...~1|...~2|` and only use the 5 legal operators: "
         "`none`, `skip_connect`, `nor_conv_1x1`, `nor_conv_3x3`, `avg_pool_3x3`;\n"
         "- Apply meaningful architectural improvements for each particle (avoid leaving a particle unchanged), and write "
@@ -254,9 +256,9 @@ def build_pso_batch_prompt(
         "## 6. Task\n"
         f"For all {len(batch_particles)} particle(s) in the mini-batch above (`particle_id` list: `{expected_ids}`), "
         "follow **Section 3 (Chain-of-Thought Workflow)** and **Section 4 (Output Format Constraints)**. "
-        "Synthesize each particle's **[Inertia]**, **[Cognitive]**, and **[Social]** information to refine its "
-        "architecture encoding, and generate a complete, untruncated modification log detailing which edge operators "
-        "changed and why."
+        "Synthesize each particle's **[Inertia]**, **[Cognitive]**, and **[Social]** information to write a complete, "
+        "untruncated modification log (`reason`) detailing which edge operators changed and why, followed by its refined "
+        "`new_encoding`."
     )
 
     return "\n\n".join(
