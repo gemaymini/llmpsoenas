@@ -82,8 +82,11 @@ def resolve_llm_api_key(
 class LLMConfig:
     """Configuration for OpenAI-compatible and DeepSeek reasoning/chat LLMs."""
 
-    model: str = "deepseek-v4.1-flash"
-    api_base: str = "https://token0001.com/v1"
+    model: str = "deepseek-flash"
+    # model: str = "deepseek-v4.1-flash"
+    api_base: str = "https://api.deepseek.com"
+#   api_base: str = "https://token0001.com/v1"
+
     api_key: Optional[str] = None
     # Thinking / reasoning effort setting ("low", "medium", "high", "minimal", or None/"none" to disable)
     reasoning_effort: Optional[str] = "None"
