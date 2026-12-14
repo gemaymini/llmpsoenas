@@ -952,11 +952,20 @@ class TestLLMPSOIntegration(unittest.TestCase):
         self.assertEqual(default_pso.early_stop_patience, 3)
 
         cli_defaults = _build_arg_parser().parse_args([])
+        self.assertEqual(cli_defaults.model, LLMConfig.model)
+        self.assertEqual(cli_defaults.api_base, LLMConfig.api_base)
         self.assertEqual(cli_defaults.num_particles, 10)
         self.assertEqual(cli_defaults.llm_batch_size, 2)
         self.assertEqual(cli_defaults.max_iters, 20)
         self.assertEqual(cli_defaults.warmup_iters, 10)
         self.assertEqual(cli_defaults.patience, 3)
+
+        with patch.object(LLMConfig, "model", "custom-ds-model"), patch.object(
+            LLMConfig, "api_base", "https://custom.example.com/v1"
+        ):
+            patched_defaults = _build_arg_parser().parse_args([])
+            self.assertEqual(patched_defaults.model, "custom-ds-model")
+            self.assertEqual(patched_defaults.api_base, "https://custom.example.com/v1")
 
         # 2. Prompt JSON schema & MockLLMClient emit "reason" strictly before "new_encoding"
         snap = ArchSnapshot(ops_to_arch_str(["nor_conv_3x3"] * 6), 50.0, 90.0)

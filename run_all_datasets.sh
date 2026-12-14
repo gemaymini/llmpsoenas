@@ -45,25 +45,86 @@ if [[ -z "${BENCHMARK_PATH}" ]]; then
   done
 fi
 
-# Configurable experiment hyperparameters (aligned with V1_1 baseline)
-MODEL="${MODEL:-deepseek-v4.1-flash}"
-API_BASE="${API_BASE:-https://token0001.com/v1}"
-REASONING_EFFORT="${REASONING_EFFORT:-none}"
-NO_THINKING="${NO_THINKING:-1}"            # 1 -> pass --no-thinking; 0 -> enable thinking
-SHOW_NASBENCH201="${SHOW_NASBENCH201:-0}"  # 0 -> omit NAS-Bench-201 name (default); 1 -> pass --show-nasbench201
+# Read default hyperparameters directly from llm_pso_nas/config.py (overridable via env vars)
+{
+  IFS= read -r _CFG_MODEL
+  IFS= read -r _CFG_API_BASE
+  IFS= read -r _CFG_EFFORT
+  IFS= read -r _CFG_NO_THINKING
+  IFS= read -r _CFG_SHOW_NB201
+  IFS= read -r _CFG_PROXY
+  IFS= read -r _CFG_DEVICE
+  IFS= read -r _CFG_NUM_PARTICLES
+  IFS= read -r _CFG_BATCH_SIZE
+  IFS= read -r _CFG_MAX_ITERS
+  IFS= read -r _CFG_WARMUP
+  IFS= read -r _CFG_PATIENCE
+  IFS= read -r _CFG_BUDGET
+  IFS= read -r _CFG_SEED
+  IFS= read -r _CFG_OUTPUT_ROOT
+} < <(
+  "${PYTHON_BIN}" -c '
+from llm_pso_nas.config import LLMConfig, ProxyConfig, PSOConfig
 
-PROXY="${PROXY:-zenscore}"
-DEVICE="${DEVICE:-auto}"
-NUM_PARTICLES="${NUM_PARTICLES:-10}"
-LLM_BATCH_SIZE="${LLM_BATCH_SIZE:-2}"
-MAX_ITERS="${MAX_ITERS:-20}"
-WARMUP_ITERS="${WARMUP_ITERS:-10}"
-PATIENCE="${PATIENCE:-3}"
-MAX_TRUE_QUERIES="${MAX_TRUE_QUERIES:-100}"
-SEED="${SEED:-42}"
+raw_effort = (LLMConfig.reasoning_effort or "").strip().lower()
+disable_aliases = {"none", "disabled", "off", "false"}
+if LLMConfig.thinking is False or raw_effort in disable_aliases:
+    no_thinking = "1"
+elif LLMConfig.thinking is True or bool(raw_effort):
+    no_thinking = "0"
+else:
+    no_thinking = "1"
+effort = (
+    raw_effort
+    if raw_effort in ("low", "medium", "high", "minimal", "none")
+    else ("low" if no_thinking == "0" else "none")
+)
+budget = PSOConfig.max_true_queries if PSOConfig.max_true_queries is not None else 0
+vals = [
+    LLMConfig.model,
+    LLMConfig.api_base,
+    effort,
+    no_thinking,
+    "1" if PSOConfig.show_nasbench201 else "0",
+    ProxyConfig.proxy_name,
+    ProxyConfig.device,
+    PSOConfig.num_particles,
+    PSOConfig.llm_batch_size,
+    PSOConfig.max_iters,
+    PSOConfig.warmup_iters,
+    PSOConfig.early_stop_patience,
+    budget,
+    PSOConfig.seed,
+    PSOConfig.output_dir,
+]
+print("\n".join(str(v) for v in vals))
+'
+)
+
+MODEL="${MODEL:-${_CFG_MODEL}}"
+API_BASE="${API_BASE:-${_CFG_API_BASE}}"
+REASONING_EFFORT="${REASONING_EFFORT:-${_CFG_EFFORT}}"
+if [[ -z "${NO_THINKING:-}" ]]; then
+  if [[ "${REASONING_EFFORT}" != "none" ]]; then
+    NO_THINKING="0"
+  else
+    NO_THINKING="${_CFG_NO_THINKING}"
+  fi
+fi
+SHOW_NASBENCH201="${SHOW_NASBENCH201:-${_CFG_SHOW_NB201}}"  # 0 -> omit NAS-Bench-201 name; 1 -> pass --show-nasbench201
+
+PROXY="${PROXY:-${_CFG_PROXY}}"
+DEVICE="${DEVICE:-${_CFG_DEVICE}}"
+NUM_PARTICLES="${NUM_PARTICLES:-${_CFG_NUM_PARTICLES}}"
+LLM_BATCH_SIZE="${LLM_BATCH_SIZE:-${_CFG_BATCH_SIZE}}"
+MAX_ITERS="${MAX_ITERS:-${_CFG_MAX_ITERS}}"
+WARMUP_ITERS="${WARMUP_ITERS:-${_CFG_WARMUP}}"
+PATIENCE="${PATIENCE:-${_CFG_PATIENCE}}"
+MAX_TRUE_QUERIES="${MAX_TRUE_QUERIES:-${_CFG_BUDGET}}"
+SEED="${SEED:-${_CFG_SEED}}"
 NUM_RUNS="${NUM_RUNS:-10}"
 RESUME_IF_EXISTS="${RESUME_IF_EXISTS:-1}"  # 1 -> auto-resume unfinished runs if output dir exists
-OUTPUT_ROOT="${OUTPUT_ROOT:-outputs}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-${_CFG_OUTPUT_ROOT}}"
 
 EXTRA_ARGS=("$@")
 IS_MOCK=0

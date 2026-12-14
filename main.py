@@ -46,54 +46,72 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         description="LLM-assisted PSO Neural Architecture Search on NAS-Bench-201 with Zen-Score"
     )
 
+    _raw_effort = (LLMConfig.reasoning_effort or "").strip().lower()
+    _disable_aliases = {"none", "disabled", "off", "false"}
+    if LLMConfig.thinking is False or _raw_effort in _disable_aliases:
+        _default_no_thinking = LLMConfig.thinking is False
+        _default_effort = "none"
+    elif LLMConfig.thinking is True or bool(_raw_effort):
+        _default_no_thinking = False
+        _default_effort = (
+            _raw_effort if _raw_effort in {"low", "medium", "high", "minimal"} else "low"
+        )
+    else:
+        _default_no_thinking = False
+        _default_effort = "none"
+
+    _default_budget = (
+        PSOConfig.max_true_queries if PSOConfig.max_true_queries is not None else 0
+    )
+
     # LLM parameters
     parser.add_argument(
         "--model",
         type=str,
-        default=_d("deepseek-v4.1-flash"),
-        help="LLM model name (default: deepseek-v4.1-flash)",
+        default=_d(LLMConfig.model),
+        help=f"LLM model name (default: {LLMConfig.model})",
     )
     parser.add_argument(
         "--api-base",
         type=str,
-        default=_d("https://token0001.com/v1"),
-        help="OpenAI-compatible API base URL",
+        default=_d(LLMConfig.api_base),
+        help=f"OpenAI-compatible API base URL (default: {LLMConfig.api_base})",
     )
     parser.add_argument(
         "--api-key",
         type=str,
-        default=_d(None),
+        default=_d(LLMConfig.api_key),
         help="LLM API key (defaults to LLM_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY or .env)",
     )
     parser.add_argument(
         "--reasoning-effort",
         type=str,
-        default=_d("low"),
+        default=_d(_default_effort),
         choices=["low", "medium", "high", "minimal", "none"],
-        help="Thinking/reasoning effort strength (default: low; pass 'none' to disable thinking)",
+        help=f"Thinking/reasoning effort strength (default: {_default_effort}; pass 'none' to disable thinking)",
     )
     parser.add_argument(
         "--no-thinking",
         action="store_true",
-        default=_d(False),
+        default=_d(_default_no_thinking),
         help="Explicitly disable thinking mode (for DeepSeek V4 sends thinking={'type': 'disabled'})",
     )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=_d(None),
+        default=_d(LLMConfig.max_completion_tokens),
         help="Optional max output tokens override (defaults to 8192 for DeepSeek models)",
     )
     parser.add_argument(
         "--temperature",
         type=float,
-        default=_d(None),
+        default=_d(LLMConfig.temperature),
         help="Optional sampling temperature",
     )
     parser.add_argument(
         "--api-mode",
         type=str,
-        default=_d("chat_completions"),
+        default=_d(LLMConfig.api_mode),
         choices=["chat_completions", "responses"],
         help="OpenAI endpoint mode (/v1/chat/completions or /v1/responses)",
     )
@@ -108,14 +126,14 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
     parser.add_argument(
         "--benchmark-backend",
         type=str,
-        default=_d("auto"),
+        default=_d(BenchmarkConfig.backend),
         choices=["auto", "nasbench201", "nats_bench", "pkl_cache", "json_table", "mock"],
         help="Benchmark lookup backend",
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        default=_d("cifar10"),
+        default=_d(BenchmarkConfig.dataset),
         choices=["cifar10", "cifar10-valid", "cifar100", "ImageNet16-120"],
         help="Target NAS-Bench-201 dataset",
     )
@@ -124,49 +142,70 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
     parser.add_argument(
         "--proxy",
         type=str,
-        default=_d("zenscore"),
+        default=_d(ProxyConfig.proxy_name),
         choices=ProxyRegistry.available_proxies(),
-        help="Zero-cost proxy metric name (default: zenscore)",
+        help=f"Zero-cost proxy metric name (default: {ProxyConfig.proxy_name})",
     )
     parser.add_argument(
-        "--zen-batch-size", type=int, default=_d(32), help="Zen-Score mini-batch size"
+        "--zen-batch-size",
+        type=int,
+        default=_d(ProxyConfig.batch_size),
+        help="Zen-Score mini-batch size",
     )
     parser.add_argument(
-        "--zen-repeat", type=int, default=_d(8), help="Zen-Score Monte Carlo repeats"
+        "--zen-repeat",
+        type=int,
+        default=_d(ProxyConfig.repeat),
+        help="Zen-Score Monte Carlo repeats",
     )
     parser.add_argument(
-        "--zen-gamma", type=float, default=_d(1e-2), help="Zen-Score perturbation alpha"
+        "--zen-gamma",
+        type=float,
+        default=_d(ProxyConfig.mixup_gamma),
+        help="Zen-Score perturbation alpha",
     )
     parser.add_argument(
-        "--device", type=str, default=_d("auto"), help="PyTorch device (auto/cuda/mps/cpu)"
+        "--device",
+        type=str,
+        default=_d(ProxyConfig.device),
+        help="PyTorch device (auto/cuda/mps/cpu)",
     )
 
     # PSO & early stopping parameters
     parser.add_argument(
-        "--num-particles", type=int, default=_d(10), help="Swarm population size N"
+        "--num-particles",
+        type=int,
+        default=_d(PSOConfig.num_particles),
+        help="Swarm population size N",
     )
     parser.add_argument(
-        "--llm-batch-size", type=int, default=_d(2), help="Mini-batch size sent to LLM"
+        "--llm-batch-size",
+        type=int,
+        default=_d(PSOConfig.llm_batch_size),
+        help="Mini-batch size sent to LLM",
     )
     parser.add_argument(
-        "--max-iters", type=int, default=_d(20), help="Maximum PSO iterations"
+        "--max-iters",
+        type=int,
+        default=_d(PSOConfig.max_iters),
+        help="Maximum PSO iterations",
     )
     parser.add_argument(
         "--warmup-iters",
         type=int,
-        default=_d(10),
+        default=_d(PSOConfig.warmup_iters),
         help="Warmup iterations k excluded from early-stopping patience count",
     )
     parser.add_argument(
         "--patience",
         type=int,
-        default=_d(3),
+        default=_d(PSOConfig.early_stop_patience),
         help="Early-stopping patience rounds after warmup",
     )
     parser.add_argument(
         "--no-early-stop",
         action="store_true",
-        default=_d(False),
+        default=_d(not PSOConfig.enable_early_stopping),
         help="Disable early stopping",
     )
     parser.add_argument(
@@ -174,17 +213,17 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         "--budget",
         dest="max_true_queries",
         type=int,
-        default=_d(100),
+        default=_d(_default_budget),
         help=(
-            "Total unique true validation query budget across initialization and search "
-            "(default: 100; pass 0 or negative for unlimited). Early stopping spends the "
+            f"Total unique true validation query budget across initialization and search "
+            f"(default: {_default_budget}; pass 0 or negative for unlimited). Early stopping spends the "
             "remaining budget on proxy-ranked, diverse candidates."
         ),
     )
     parser.add_argument(
         "--budget-per-iter",
         type=int,
-        default=_d(None),
+        default=_d(PSOConfig.budget_per_iter),
         help=(
             "Optional explicit per-iteration reference true-query target; defaults to dynamic "
             "ceil(remaining_budget / remaining_iters) when --max-true-queries is enabled"
@@ -193,7 +232,7 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
     parser.add_argument(
         "--gbest-update-mode",
         type=str,
-        default=_d("per_batch"),
+        default=_d(PSOConfig.gbest_update_mode),
         choices=["per_batch", "per_iteration"],
         help="When to update gbest across mini-batches within an iteration",
     )
@@ -202,14 +241,17 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         "--show-search-space-name",
         dest="show_nasbench201",
         action="store_true",
-        default=_d(False),
+        default=_d(PSOConfig.show_nasbench201),
         help=(
             "Explicitly state in the LLM prompt that the search space is NAS-Bench-201 "
             "(omitted by default)"
         ),
     )
     parser.add_argument(
-        "--seed", type=int, default=_d(42), help="Base random seed (default: 42)"
+        "--seed",
+        type=int,
+        default=_d(PSOConfig.seed),
+        help=f"Base random seed (default: {PSOConfig.seed})",
     )
     parser.add_argument(
         "--num-runs",
@@ -227,7 +269,10 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         help="Explicit list/range of seeds (e.g. `--seeds 42,43,44` or `--seeds 42 43 44` or `--seeds 42-46`)",
     )
     parser.add_argument(
-        "--output-dir", type=str, default=_d("outputs"), help="Directory for logs/results"
+        "--output-dir",
+        type=str,
+        default=_d(PSOConfig.output_dir),
+        help="Directory for logs/results",
     )
 
     # Resume flags
@@ -645,7 +690,7 @@ def main(argv: list[str] | None = None) -> int:
         model_val = args.model if "model" in explicit_keys else saved_exp_cfg.llm.model
         if "api_key" in explicit_keys:
             api_key_val = args.api_key
-        elif "model" in explicit_keys:
+        elif "model" in explicit_keys or "api_base" in explicit_keys:
             api_key_val = resolve_llm_api_key(model=model_val)
         else:
             api_key_val = saved_exp_cfg.llm.api_key
@@ -782,7 +827,10 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output_dir,
         )
     else:
-        thinking_flag = False if args.no_thinking else None
+        if "no_thinking" in explicit_keys:
+            thinking_flag = False if args.no_thinking else None
+        else:
+            thinking_flag = False if args.no_thinking else LLMConfig.thinking
         effort_val = None if args.reasoning_effort == "none" else args.reasoning_effort
         llm_cfg = LLMConfig(
             model=args.model,
