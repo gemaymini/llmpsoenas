@@ -857,6 +857,66 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertTrue(third.inertia.was_dedup_mutated)
             self.assertEqual(set(opt.proxy_only_archive), {third.current.arch_str})
 
+    def test_shared_position_sync_across_and_within_batches(self) -> None:
+        initial = [ops_to_arch_str([op] * 6) for op in ("skip_connect", "nor_conv_1x1")]
+        low = ops_to_arch_str(["avg_pool_3x3"] * 6)
+        shared = ops_to_arch_str(["nor_conv_3x3"] * 6)
+        target = ops_to_arch_str(["skip_connect"] + ["nor_conv_3x3"] * 5)
+        scores = {initial[0]: 10, initial[1]: 100, low: 5, shared: 50, target: 70}
+        values = {initial[0]: 80, initial[1]: 80, shared: 95, target: 85}
+
+        # Particle 1 reaches shared first. Particle 0 validates it in round 2.
+        for size in (1, 2):
+            with self.subTest(batch_size=size), tempfile.TemporaryDirectory() as tmpdir:
+                cfg = ExperimentConfig(pso=PSOConfig(
+                    num_particles=2, llm_batch_size=size, max_iters=2,
+                    max_true_queries=None, output_dir=tmpdir,
+                ))
+                proxy, bench = FlatProxyEvaluator(), MockNASBench201Evaluator()
+                opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient())
+                replies = []
+                for moves in ((low, shared), (shared, target)):
+                    items = [{"particle_id": i, "new_encoding": a} for i, a in enumerate(moves)]
+                    for start in range(0, 2, size):
+                        replies.append(LLMResponse(json.dumps(items[start:start + size])))
+                with (
+                    patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=initial),
+                    patch.object(proxy, "_compute_score", side_effect=scores.__getitem__),
+                    patch.object(bench, "_query_validation_impl", side_effect=values.__getitem__),
+                    patch.object(opt.llm, "generate", side_effect=replies),
+                ):
+                    result = opt.run()
+
+                prompt = opt.llm_traces[-1]["prompt"].split("### Particle ID: 1\n")[1]
+                expected = "95.00%" if size == 1 else "Not queried"
+                self.assertIn(f"Current True Performance (Validation Accuracy): {expected}", prompt)
+                self.assertIn(f"previous = 80.00%, current = {expected}", prompt)
+                self.assertIn(f"pbest Encoding: `{shared if size == 1 else initial[1]}`", prompt)
+
+                particle = result.final_particles[1]
+                self.assertEqual(particle.pbest.arch_str, shared)
+                self.assertEqual(particle.inertia.prev_true_val_acc, 95)
+                # Only the updated pbest gate (50 instead of 100) admits target.
+                self.assertEqual(particle.current.true_val_acc, 85)
+                self.assertEqual(result.history[1].num_pbest_updates_this_iter, 2)
+                self.assertEqual(bench.total_val_query_calls, 4)
+
+    def test_sync_inertia_when_current_accuracy_is_already_known(self) -> None:
+        from llm_pso_nas.particle import ArchSnapshot, InertiaRecord, Particle
+
+        prev = ops_to_arch_str(["skip_connect"] * 6)
+        new = ops_to_arch_str(["nor_conv_3x3"] * 6)
+        current = ArchSnapshot(new, 50, 95)
+        inertia = InertiaRecord(prev, 10, None, new, 50, None, "")
+        particle = Particle(0, current, current, inertia)
+        bench = MockNASBench201Evaluator()
+        bench.queried_val_archive = {prev: 80, new: 95}
+        opt = LLMPSONASOptimizer(ExperimentConfig(), FlatProxyEvaluator(), bench, MockLLMClient())
+
+        self.assertEqual(opt._sync_queried_particles([particle]), 0)
+        self.assertEqual(inertia.prev_true_val_acc, 80)
+        self.assertEqual(inertia.new_true_val_acc, 95)
+
     def test_proxy_only_sampling_uses_rank_and_updates_nearest_distance(self) -> None:
         class LossProxy(FlatProxyEvaluator):
             @property

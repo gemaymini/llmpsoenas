@@ -560,18 +560,18 @@ class LLMPSONASOptimizer:
             add_reference(chosen)
         return selected
 
-    def _sync_queried_particles(self) -> int:
-        """A different particle or a fallback query may have validated this position."""
+    def _sync_queried_particles(self, particles: Sequence[Particle]) -> int:
+        """Refresh validation scores from the archive and count personal best improvements."""
         updates = 0
         queried = self.benchmark.queried_val_archive
-        for particle in self.particles:
+        for particle in particles:
             current = particle.current
-            if current.true_val_acc is not None or current.arch_str not in queried:
-                continue
-            current.true_val_acc = queried[current.arch_str]
-            if particle.inertia is not None:
-                particle.inertia.new_true_val_acc = current.true_val_acc
-            if self._is_true_better(current, particle.pbest):
+            current.true_val_acc = queried.get(current.arch_str, current.true_val_acc)
+            inertia = particle.inertia
+            if inertia is not None:
+                inertia.prev_true_val_acc = queried.get(inertia.prev_arch, inertia.prev_true_val_acc)
+                inertia.new_true_val_acc = queried.get(inertia.new_arch, inertia.new_true_val_acc)
+            if current.true_val_acc is not None and self._is_true_better(current, particle.pbest):
                 particle.pbest = dataclasses.replace(current)
                 updates += 1
         return updates
@@ -607,7 +607,7 @@ class LLMPSONASOptimizer:
 
         # Attribute the extra queries to the final round without changing the
         # improvement flag or patience counter that triggered early stopping.
-        updates = self._sync_queried_particles()
+        updates = self._sync_queried_particles(self.particles)
         elapsed = time.monotonic() - started
         self.cumulative_elapsed_sec += elapsed
         if self.history:
@@ -1154,6 +1154,7 @@ class LLMPSONASOptimizer:
                 if self._budget_reached():
                     break
 
+                num_pbest_updates_iter += self._sync_queried_particles(mini_batch)
                 proposals = self._request_batch_proposals(
                     mini_batch=mini_batch,
                     iteration=iteration,
@@ -1161,6 +1162,8 @@ class LLMPSONASOptimizer:
                 )
 
                 for particle in mini_batch:
+                    # An earlier particle in this batch may have validated the current position.
+                    num_pbest_updates_iter += self._sync_queried_particles((particle,))
                     prev_snap = particle.current
                     proposal = proposals[particle.particle_id]
                     llm_arch = proposal.new_arch
@@ -1314,7 +1317,7 @@ class LLMPSONASOptimizer:
                     else:
                         pending_gbest_candidates.append(queried_snap)
 
-            num_pbest_updates_iter += self._sync_queried_particles()
+            num_pbest_updates_iter += self._sync_queried_particles(self.particles)
 
             # Synchronous gbest update option
             if self.cfg.pso.gbest_update_mode == "per_iteration":
