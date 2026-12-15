@@ -967,11 +967,24 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(patched_defaults.model, "custom-ds-model")
             self.assertEqual(patched_defaults.api_base, "https://custom.example.com/v1")
 
-        # 2. Prompt JSON schema & MockLLMClient emit "reason" strictly before "new_encoding"
+        # 2. Prompt Section 3 CoT & Section 4 JSON schema emit "reason" strictly before "new_encoding"
         snap = ArchSnapshot(ops_to_arch_str(["nor_conv_3x3"] * 6), 50.0, 90.0)
         prompt = build_pso_batch_prompt([Particle(0, snap, snap)], gbest=snap)
+        section_3 = prompt.split("## 3. Chain-of-Thought Workflow")[1].split("## 4.")[0]
+        self.assertIn("analyze the improvement rationale and direction for this particle", section_3)
+        self.assertIn("which modifications have been beneficial and which have been harmful", section_3)
+        self.assertIn("which network structures are beneficial across the global search space", section_3)
+        self.assertNotIn("counterproductive", section_3)
         section_4 = prompt.split("## 4. Output Format Constraints")[1].split("## 5.")[0]
         self.assertLess(section_4.index('"reason"'), section_4.index('"new_encoding"'))
+        for ref_label in (
+            "`Current Encoding`",
+            "`Previous Original Encoding`",
+            "`pbest Encoding`",
+            "`gbest Encoding`",
+            "mutually distinct `new_encoding`",
+        ):
+            self.assertIn(ref_label, section_4)
 
         mock_resp = MockLLMClient(seed=42).generate(prompt)
         self.assertLess(mock_resp.content.index('"reason"'), mock_resp.content.index('"new_encoding"'))
