@@ -182,13 +182,17 @@ class PSOConfig:
     # Total budget of unique true performance queries across init + search (default: 100; None/<=0 = unlimited).
     # Early stopping spends any remaining finite budget before final testing.
     max_true_queries: Optional[int] = 100
-    # Optional explicit per-iteration reference query target; if None and max_true_queries is set,
-    # dynamically computed each iteration as ceil(remaining_budget / remaining_iters).
-    budget_per_iter: Optional[int] = None
+    # Per-edge mutation probability when deduplicating an already-queried (or self-colliding) encoding
+    dedup_mutation_prob: float = 1.0 / 6.0
+    # Budget-annealed query probability parameters for proposals in (min(pbest, curr), max(pbest, curr)]
+    query_prob_alpha: float = 0.5
+    query_prob_kappa: float = 0.35
+    query_prob_tau_min: float = 0.08
+    query_prob_tau_max: float = 0.35
     # "per_batch": update gbest immediately after each mini-batch (asynchronous PSO)
     # "per_iteration": update gbest after all mini-batches in the current round finish (synchronous PSO)
     gbest_update_mode: Literal["per_batch", "per_iteration"] = "per_batch"
-    # Avoid sampling completely disconnected (Node 0 -/-> Node 3) cells during random init/mutation
+    # Avoid sampling completely disconnected (Node 0 -/-> Node 3) cells during random init
     avoid_disconnected: bool = False
     # Whether to explicitly state in the prompt that the search space is NAS-Bench-201 (False by default)
     show_nasbench201: bool = False
@@ -198,8 +202,10 @@ class PSOConfig:
     def __post_init__(self) -> None:
         if self.max_true_queries is not None and self.max_true_queries <= 0:
             self.max_true_queries = None
-        if self.budget_per_iter is not None and self.budget_per_iter < 0:
-            self.budget_per_iter = 0
+        if not (0.0 < self.dedup_mutation_prob <= 1.0):
+            raise ValueError(
+                f"dedup_mutation_prob must be in (0, 1], got {self.dedup_mutation_prob}"
+            )
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PSOConfig":

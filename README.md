@@ -1,106 +1,152 @@
-# LLM-PSO-NAS: LLM 辅助粒子群神经网络架构搜索基线
+# LLM-PSO-NAS 算法设计逻辑
 
-基于 **NAS-Bench-201** 搜索空间与 **Zen-Score** 零成本代理指标的大语言模型改进粒子群（LLM-assisted PSO）神经架构搜索基线代码实现。
+LLM-PSO-NAS 是一种融合**大语言模型（LLM）拓扑推理**、**粒子群优化（PSO）群体动力学**与**零成本代理指标（Zen-Score）预算退火门控**的神经架构搜索算法。
 
-## 核心特性
+---
 
-1. **NAS-Bench-201 原文对齐**（`llm_pso_nas/search_space/`）：
-   - 完整实现 4 节点 6 有向边 Cell DAG 编码解析、连通性检测、逐边拓扑差异对比与去重随机变异；
-   - 内置与官方 `xautodl` 完全一致的 `TinyNetwork`（含 `forward_pre_GAP`），无需依赖旧版 `xautodl` 包即可直接构建网络计算零成本代理指标。
-2. **可扩展零成本代理评估框架**（`llm_pso_nas/proxies/`）：
-   - 抽象基类 `BaseProxyEvaluator` + `@register_proxy` 注册器，内置评估缓存与指标方向感知（`higher_is_better`）；
-   - `ZenScoreEvaluator` 在 Zen-NAS 的扰动与 BN 缩放公式上增加了两项修正。构建代理网络前，按 `get_active_edges` 将不在输入到输出路径上的边置为 `none`，仅统计有效边和固定骨干中的 BN。对同一节点的多条无 BN 入边（`skip_connect` 和 `avg_pool_3x3`）取平均，再与卷积分支相加，避免重复叠加相同信号。原始架构编码和基准网络保持不变。
-   - 新版 Zen-Score 的 `proxy_score_version` 为 2。续搜旧版检查点时会重新计算已归档的代理分，复用原有验证集查询结果。首次恢复可能较慢。
-3. **动态提示词映射 PSO 三要素**（`llm_pso_nas/llm/` & `llm_pso_nas/optimizer/`）：
-   - **惯性（Inertia）** 对比上一轮实际评估的新编码与上一轮原编码，列出逐边算子差异、两者的代理分及差值（新分减原分）和可用验证精度。若发生去重变异，以变异后实际评估的编码为准。上一轮的 LLM 原始提议、修改理由和系统变异日志均不进入惯性提示。
-   - **认知（Cognitive）**：当前编码与 `pbest` 的逐边算子差异及代理/真实性能对比；
-   - **社会（Social）**：当前编码与 `gbest` 的逐边算子差异及代理/真实性能对比；
-   - 默认调用 `model="deepseek-v4.1-flash"`，`api_base="https://token0001.com/v1"`，开启低强度思考模式 `thinking={"type": "enabled"}` + `reasoning_effort="low"`（也可传 `--no-thinking` 切换为非思考极速模式）。
-4. **分粒子去重、每轮保底查询与早停补查**
-   - `queried_val_archive` 保存已查验证集精度的架构，`evaluated_proxy_archive` 保存本次搜索的全部代理分。两者的差集构成 `proxy_only_archive`。同一架构未通过某个粒子的门槛时，其他粒子仍可复用代理分，只要优于自己的 `pbest` 就能触发真实查询。随机变异会跳过已真实查询的架构和已知无法通过当前粒子门槛的邻居，保留从 1 跳扩展到 2 跳的能力。
-   - 总预算默认是 100 个不同架构的验证集查询（`--max-true-queries 100`，含初始化）。每轮按剩余预算与剩余轮数计算参考值 `budget_per_iter`。通过门槛的候选在总预算内全部查询，数量不足时按代理分从当轮未查询候选中补足。
-   - 预热轮次不计入早停耐心轮数。触发早停后停止调用 LLM，从仅有代理分的候选中无放回抽样，用完剩余预算。抽样权重为**代理分排名 × 最小汉明距离**。排名从最差的 1 开始，同分同排名。距离按 6 条边中算子不同的数量计算，参照集合包含已真实查询和本次已抽中的架构。候选不足时，随机生成未见过的架构并先计算代理分。预算设为 0 或负数时关闭总量限制和早停补查。
-   - 补查次数记入最后一轮的 `num_archive_queries_this_iter` 和该轮查询总数，早停判定保留补查前的状态。所有验证查询结束后，只对验证集最优架构查询一次测试集精度。
+## 1. 搜索空间与网络表示
 
-## 快速使用
+1. **Cell 有向无环图（DAG）拓扑**
+   - 每个搜索单元（Cell）为包含 4 个节点（`0, 1, 2, 3`）和 6 条有向边的稠密有向无环图。
+   - 节点 `0` 为单元输入特征图 $X_0$，节点 `3` 为单元输出特征图 $X_3$；每个后继节点 $j \in \{1, 2, 3\}$ 对所有前驱边的变换结果按元素求和：
+     $$X_j = \sum_{i < j} \operatorname{op}_{i \to j}(X_i)$$
 
-### 1. 安装依赖
+2. **编码语法与候选算子**
+   - 6 条有向边按固定顺序 `(0->1), (0->2), (1->2), (0->3), (1->3), (2->3)` 唯一编码为字符串：
+     `|op_0_1~0|+|op_0_2~0|op_1_2~1|+|op_0_3~0|op_1_3~1|op_2_3~2|`
+   - 每条边从 5 种候选算子中取值：`none`（零张量通路）、`skip_connect`（恒等残差捷径）、`nor_conv_1x1`（`ReLU -> 1x1 Conv -> BN`）、`nor_conv_3x3`（`ReLU -> 3x3 Conv -> BN`）、`avg_pool_3x3`（`3x3` 平均池化），全空间共 $5^6 = 15625$ 种架构编码。
 
-```bash
-pip install -r requirements.txt
-# 如直接传入预提取的 .acc_cache.pkl 或 .json 精度表，无需额外安装 benchmark 包；
-# 如需直接读取 4.7GB 原始 .pth / NATS-Bench 权重表文件，选装其一：
-pip install nats_bench   # 或 pip install nas-bench-201
-```
+3. **宏观骨干网络**
+   - 输入 RGB 图像（`cifar10` / `cifar100` 为 `32x32`，`ImageNet16-120` 为 `16x16`）首先经过固定 `3x3 Conv + BN` Stem 层映射为 `16` 通道。
+   - 骨干由 3 个顺序阶段组成，每个阶段堆叠 $N_{\text{cell}} = 5$ 个结构相同的搜索 Cell（共 15 个搜索 Cell），三个阶段的通道宽度依次为 `16`、`32`、`64`；相邻阶段之间通过步长为 `2` 的固定 `ResNetBasicblock` 完成空间分辨率减半与通道数翻倍。
+   - 末端依次通过 `BatchNorm2d(64) -> ReLU -> GlobalAvgPool -> Linear` 输出目标类别预测。
 
-### 2. 离线全流程干跑验证（无需 API Key 和 `.pth` 文件）
+---
 
-```bash
-# 若当前环境已安装 PyTorch（使用真实 Zen-Score）：
-python main.py --mock --num-particles 6 --llm-batch-size 3 --max-iters 8 --warmup-iters 2 --patience 3
+## 2. 双档案管理与零成本代理指标（Zen-Score）
 
-# 若在无 PyTorch 极简环境下仅验证 PSO 与提示词逻辑：
-python main.py --mock --proxy param_count --num-particles 6 --llm-batch-size 3 --max-iters 8
-```
+### 2.1 双档案状态管理
 
-### 3. 正式实验运行
+算法在单次搜索生命周期内维护两个归档字典：
+- **真实查询档案（`queried_val_archive`）**：保存已执行过真实验证集评估的架构编码及其真实验证集精度（`%`），总容量受唯一真实查询预算上限 $B_{\max}$（默认 `100`）管理。
+- **代理评估档案（`evaluated_proxy_archive`）**：保存本次搜索已计算过零成本代理分数的全部架构编码及其代理分数。
+- **仅代理评估池（`proxy_only_archive`）**：由 `evaluated_proxy_archive` 与 `queried_val_archive` 的键集合差集（$\mathcal{A}_{\text{proxy}} \setminus \mathcal{A}_{\text{true}}$）动态导出。
 
-```bash
-export DEEPSEEK_API_KEY="your-api-key"   # 也兼容 OPENAI_API_KEY / LLM_API_KEY 或当前目录 .env
-python main.py \
-  --model "deepseek-v4.1-flash" \
-  --api-base "https://token0001.com/v1" \
-  --reasoning-effort None \
-  --benchmark-path ~/nas/NAS-Bench-201-v1_1-096897.acc_cache.pkl \
-  --dataset cifar10 \
-  --proxy zenscore \
-  --num-particles 10 \
-  --llm-batch-size 2 \
-  --max-iters 20 \
-  --warmup-iters 12 \
-  --patience 3 \
-  --seed 42 \
-  --num-runs 5 \
-  --output-dir outputs/cifar10_baseline
-```
-> - `--num-runs N`（或 `--seeds 42,43,44` / `--seeds 42-46`）：单进程连续执行多个随机种子实验（复用 `.acc_cache.pkl` 与确定性 `Zen-Score` 缓存，同时严格隔离每个 seed 的真实查询归档），每个种子保存在 `<output-dir>/seed_<seed>/`，并在 `<output-dir>/multi_seed_summary.json` 中实时汇总各次实验的 `Mean ± Std` 与最佳结果。
-> - `--resume [PATH]` / `--resume-if-exists`：支持基于之前的日志进行断点续搜（详见下节）。
-> - `--no-thinking`（或 `--reasoning-effort none`）：对 `deepseek-v4.1-flash` 显式发送 `thinking={"type": "disabled"}` 关闭思考链。
-> - `--show-nasbench201`（别名 `--show-search-space-name`）：在提示词中显式声明搜索空间为 `NAS-Bench-201`（默认关闭/已删除显式说明，避免基准名称先验泄漏）。
-> - `--benchmark-path` 支持直接传入 `.acc_cache.pkl`（推荐，毫秒级加载且自动将 `[0, 1]` 精度转换为百分比 `%`）、原始 `.pth` 文件、NATS-Bench 目录或预导出的 `.json` 查找表。
+### 2.2 Zen-Score 零成本代理评估
 
-### 4. 断点续搜（Resume）与实时落盘机制
+1. **活跃连通子图提取**：解析编码中位于节点 `0 -> 3` 有效有向路径上的活跃边集合保留原算子，其余边在代理评估模型中置为 `none`。若节点 `0` 至节点 `3` 之间缺乏有效算子路径（断连图），直接赋予固定低分哨兵值 `-1e9`。
+2. **并行直通/池化分支归一化**：当同一目标节点同时汇入 $k \ge 2$ 条 `skip_connect` 或 `avg_pool_3x3` 入边时，在代理模型前向钩子中将这 $k$ 条入边的输出各自除以 $k$ 取平均后再与卷积分支相加。
+3. **扰动敏感度与 BN 尺度对数聚合**：在隔离的确定性随机种子下重复 $R$ 次（默认 $R = 8$，批大小 `32`，扰动强度 $\gamma = 10^{-2}$）。每次对网络卷积与线性层权重按标准正态分布 $\mathcal{N}(0, 1)$ 初始化，输入高斯随机张量 $x$ 与微扰张量 $x + \gamma \epsilon$，取全局平均池化前特征差值的 $L_1$ 范数均值 $\Delta$，叠加全部活跃 `BatchNorm2d` 层运行方差标准差的对数和，并对 $R$ 次采样取均值：
+   $$\text{Zen-Score} = \frac{1}{R} \sum_{r=1}^{R} \left( \log \Delta^{(r)} + \sum_{m \in \mathcal{B}_{\text{active}}} \log \sqrt{\operatorname{mean}\!\big(\sigma_{m,(r)}^2\big)} \right)$$
 
-搜索过程中，优化器会在**种群初始化完成后、每个 LLM mini-batch 完成后以及每轮迭代结束后**原子更新 `<output-dir>/checkpoint.json`，并将每次 LLM 交互实时流式追加到 `<output-dir>/llm_traces.jsonl`。同时兼容从旧版已完成的 `search_result.json` 加载状态继续增加轮数：
+---
 
-```bash
-# 1) 单次或多随机种子实验中途断网/中断后，原地无缝恢复（自动继承原实验配置，在多 seed 模式下自动跳过已完成的 seed 并从中断的 mini-batch 继续）：
-python main.py --resume outputs/cifar10_baseline
+## 3. 粒子状态结构与群体初始化
 
-# 2) 已用完原预算时，调大预算和轮数或耐心值继续搜索（可用 --output-dir 指定新目录）：
-python main.py --resume outputs/cifar10_run1 --max-iters 30 --patience 6 --max-true-queries 150
+1. **粒子与群体状态**
+   - 每个粒子 `Particle` 由四部分组成：
+     - `particle_id`：粒子编号；
+     - `current`：当前位置快照 `ArchSnapshot`（包含编码字符串、代理分数、可选真实验证集精度）；
+     - `pbest`：个体历史最优快照 `ArchSnapshot`（包含编码字符串、代理分数、已查询的真实验证集精度）；
+     - `inertia`：惯性轨迹记录 `InertiaRecord`（包含上一轮原位置与上一轮实际落点位置的编码、代理分数及可用验证集精度，同时在本地保存 LLM 修改推理解释与去重标记）。
+   - 群体共享全局最优快照 `gbest`。两个已真实查询快照之间的优劣比较以**真实验证集精度为主键**，精度完全相等时以**代理指标为次键**。
 
-# 3) 集群/脚本无人值守模式（若目录已有日志则自动恢复，否则从头开始新搜索）：
-python main.py ... --output-dir outputs/cifar10_baseline --resume-if-exists
-```
+2. **初始化步骤**
+   - 随机采样 $N$ 个（默认 $N = 10$）互异初始架构编码。
+   - 对全部 $N$ 个初始架构依次计算代理指标写入 `evaluated_proxy_archive`，并查询真实验证集精度写入 `queried_val_archive`。
+   - 将每个粒子的 `current` 与 `pbest` 同时初始化为各自初始评估快照（初始轮 `inertia = None`），并从中选出初始 `gbest`。
 
-### 5. 拓展新的代理评估指标
+---
 
-只需继承 `BaseProxyEvaluator` 并注册：
+## 4. 六段式动态提示词与 LLM 批次演化
 
-```python
-from llm_pso_nas.proxies import BaseProxyEvaluator, register_proxy
+每轮迭代将 $N$ 个粒子按 `llm_batch_size`（默认 `2`）切分为若干 mini-batch。在构建每个 mini-batch 的提示词前，先用 `queried_val_archive` 同步刷新该批粒子的已知真实精度与 `pbest`。
 
-@register_proxy("my_proxy")
-class MyProxyEvaluator(BaseProxyEvaluator):
-    @property
-    def name(self) -> str:
-        return "My-Proxy"
+每次 LLM 调用采用统一的**六段式英文动态提示词框架**：
+1. **角色定义（Role Definition）**：定义深度学习架构设计与粒子群拓扑优化专家职责。
+2. **搜索空间定义（Search Space Definition）**：给出目标数据集分辨率、类别数、编码格式、5 种算子定义、Cell DAG 路径拓扑规律以及三阶段宏观骨干特征图尺寸。
+3. **思维链工作流（Chain-of-Thought Workflow）**：给出当前搜索进度 `iteration/max_iters`，指导 LLM 对每个粒子依次执行四步推理：惯性回顾（Inertia Review）、认知反思（Cognitive Reflection）、社会学习（Social Learning）与最终修改方案综合（Final Decision & Modification Log Synthesis）。
+4. **输出格式与新颖性约束（Output Format Constraints）**：约束严格输出 JSON 对象，每个粒子条目按 `particle_id -> reason -> new_encoding` 字段顺序排列（先完成完整逐边修改推理解释，再给出新编码），并要求生成的新编码与该粒子的 `current`、上一轮原编码、`pbest`、`gbest` 以及同批次内其余粒子的新编码均保持互异。
+5. **粒子批次状态（Particle Mini-Batch）**：逐个展示批次内粒子的当前编码、逐边算子拆解、当前代理分数与当前验证集精度（仅代理评估位置记为 `Not queried`），并附上三组结构化对比块：
+   - **[Inertia]**：当前编码与上一轮原编码的逐边算子差异、代理分数差值及验证集精度对比；
+   - **[Cognitive]**：当前编码与个体最优 `pbest` 的逐边算子差异、代理分数差值及验证集精度对比；
+   - **[Social]**：当前编码与全局最优 `gbest` 的逐边算子差异、代理分数差值及验证集精度对比。
+6. **任务指令（Task）**：指令 LLM 为批次内全部粒子输出完整修改理由与改进编码。响应解析器内置 JSON 提取清理、单算子近似拼写修复，以及多次解析异常后的单边随机变异兜底机制。
 
-    @property
-    def higher_is_better(self) -> bool:
-        return True
+---
 
-    def _compute_score(self, arch_str: str) -> float:
-        ...
-```
+## 5. 编码去重与逐边随机邻域变异
+
+对每个粒子获得的提议编码 $x_{\text{new}}$，按以下流程执行去重与代理指标获取：
+
+1. **去重检查与逐边随机邻域变异**
+   - **变异触发条件**：当 $x_{\text{new}}$ 已存在于真实查询档案 `queried_val_archive` 中，或 $x_{\text{new}}$ 与该粒子当前位置编码 `current.arch_str` 相同时，进入循环随机邻域变异。
+   - **条件二项逐边变异机制**：每次迭代对 6 条有向边独立以小概率 $p_m$（默认 $p_m = 1/6$）判定是否变异（限定单步至少选中 1 条边），被选中的边从其余 4 种候选算子中等概率随机替换，从而在单步内按二项分布自然覆盖 1-hop、2-hop 及多跳协同邻域。
+   - **连通保持与循环终止**：每次变异生成的候选需满足节点 `0 -> 3` 存在有效连通路径；若该连通候选仍位于禁止集合（`queried_val_archive` $\cup$ `{current.arch_str}`）内，则以该候选为新锚点继续下一轮变异向外扩展邻域，直至获得位于禁止集合之外的连通编码（循环达 `1000` 步上限时由全空间随机合法采样兜底）。
+   - **直接保留路径**：若初始 $x_{\text{new}}$ 位于禁止集合之外，则直接保留该编码进入下一步。
+
+2. **代理指标复用与计算**
+   - 若去重后的编码已存在于 `evaluated_proxy_archive`（仅做过代理评估的架构），直接读取复用已缓存的代理指标 $s_{\text{new}}$；
+   - 若去重后的编码为首次出现的新架构，则调用代理评估器计算 $s_{\text{new}}$ 并写入 `evaluated_proxy_archive`。
+
+---
+
+## 6. 三段式接受与预算退火查询机制
+
+经去重与代理评估得到的候选编码**始终被接受为粒子的新当前位置 `current`**，并记录进该粒子的新 `inertia`。是否对该编码执行真实验证集查询，由当前位置代理分 $s_{\text{curr}}$、个体最优代理分 $s_{\text{pbest}}$、新编码代理分 $s_{\text{new}}$ 及剩余真实查询预算 $B_{\text{rem}} = B_{\max} - |\text{queried\_val\_archive}|$ 共同决定。
+
+### 6.1 `[min, max]` 三段式查询判据
+
+记双标杆代理分上下界为（以代理指标越大越好为例；越小越好型指标按优劣方向对称映射）：
+$$s_{\text{low}} = \min(s_{\text{pbest}},\; s_{\text{curr}}), \qquad s_{\text{high}} = \max(s_{\text{pbest}},\; s_{\text{curr}})$$
+
+在剩余真实查询预算 $B_{\text{rem}} > 0$ 时，按 $s_{\text{new}}$ 所在区间执行三分支决策：
+1. **优于上界（$s_{\text{new}} > s_{\text{high}}$）**：接受该编码并**确定性执行真实验证集查询**；
+2. **处于下界及以下（$s_{\text{new}} \le s_{\text{low}}$）**：**仅接受该编码**作为粒子新 `current`；
+3. **介于上下界之间（$s_{\text{low}} < s_{\text{new}} \le s_{\text{high}}$）**：计算预算退火概率 $p$，**以概率 $p$ 接受并执行真实验证集查询，以概率 $1 - p$ 仅接受该编码**。
+
+### 6.2 预算退火查询概率 $p$ 计算公式
+
+当 $s_{\text{low}} < s_{\text{new}} \le s_{\text{high}}$ 且 $B_{\text{rem}} > 0$ 时：
+
+1. **有效基线下界截断**（屏蔽断连负无穷哨兵值对区间跨度的影响）：
+   $$s_{\text{low}}^{\text{eff}} = \max(s_{\text{low}},\; 0)$$
+   （当 $s_{\text{new}} > s_{\text{low}}^{\text{eff}}$ 且 $s_{\text{high}} > s_{\text{low}}^{\text{eff}}$ 时继续计算下式，其余边界情形取 $p = 0$。）
+
+2. **归一化剩余搜索预算比例 $r_B \in (0, 1]$**（扣除初始化消耗的 $N$ 次查询后的搜索预算基数 $\max(1, B_{\max} - N)$；无限预算配置下取 $r_B = 1$）：
+   $$r_B = \operatorname{clip}\!\left(\frac{B_{\text{rem}}}{\max(1,\; B_{\max} - N)},\; 0,\; 1\right)$$
+
+3. **区间爬坡相对进度 $u \in (0, 1]$**：
+   $$u = \frac{s_{\text{new}} - s_{\text{low}}^{\text{eff}}}{s_{\text{high}} - s_{\text{low}}^{\text{eff}}}$$
+
+4. **距 `pbest` 单侧相对代理差距 $d \ge 0$**：
+   $$d = \frac{\max(0,\; s_{\text{pbest}} - s_{\text{new}})}{|s_{\text{pbest}}| + 10^{-8}}$$
+
+5. **退火温度 $T(r_B)$ 与最终查询概率 $p \in [0, 1]$**：
+   $$T(r_B) = \tau_{\min} + (\tau_{\max} - \tau_{\min}) \cdot r_B$$
+   $$p = r_B^{\kappa} \cdot u^{\alpha} \cdot \exp\!\left(-\frac{d}{T(r_B)}\right)$$
+   默认超参数为：$\alpha = 0.5$，$\kappa = 0.35$，$\tau_{\min} = 0.08$，$\tau_{\max} = 0.35$。
+
+### 6.3 最优快照更新与跨粒子状态同步
+
+- **即时最优更新**：每当候选编码执行真实验证集查询后，若其优于该粒子的 `pbest` 则刷新 `pbest`；`gbest` 支持 `per_batch`（每个 mini-batch 内即时异步刷新，默认模式）与 `per_iteration`（每轮全部 mini-batch 完成后统一刷新）两种更新时机。
+- **跨粒子共享同步**：在每个 mini-batch 启动前、单个粒子演化前及每轮迭代收尾时，扫描群体所有粒子并与 `queried_val_archive` 对齐——若某粒子此前“仅接受”的架构在后续被其他粒子触发了真实查询，则自动补全该粒子 `current` 与 `inertia` 中的真实验证集精度，并在满足条件时同步刷新其 `pbest`。
+
+---
+
+## 7. 预热早停、剩余预算采样与最终评估
+
+1. **带预热的早停与终止条件**
+   - 前 `warmup_iters` 轮（默认 `12` 轮）为预热阶段，耐心计数器 `no_improve_counter` 固定归零。
+   - 预热期满后（第 `warmup_iters + 1` 轮起），若当轮 `gbest` 真实验证集精度较上一轮提升超过 `early_stop_min_delta`（$10^{-6}$），计数器重置为 `0`；其余情形计数器加 `1`，当 `no_improve_counter >= early_stop_patience`（默认 `3` 轮）时触发早停。
+   - 搜索在满足“用满总查询预算 $B_{\max}$”、“触发早停”或“达到最大迭代轮数 `max_iters`（默认 `20` 轮）”任一条件时结束主循环。
+
+2. **早停剩余预算多样性补查**
+   - 当主循环因早停结束且仍有剩余真实查询预算 $B_{\text{rem}} = B_{\max} - |\text{queried\_val\_archive}| > 0$ 时，从 `proxy_only_archive` 中执行 $B_{\text{rem}}$ 次加权抽样以充分用完验证预算。
+   - 候选池内所有分值按从低到高赋秩 $\operatorname{rank}(x) \in \{1, 2, \dots\}$（同分同秩），同时计算每个候选与“已真实查询集合 $\cup$ 本阶段已抽中集合”之间在 6 条边上的最小汉明距离 $d_H^{\min}(x) \in \{1, \dots, 6\}$，按权重
+     $$w(x) = \operatorname{rank}(x) \times d_H^{\min}(x)$$
+     逐个抽样并动态更新最小汉明距离（若 `proxy_only_archive` 数量少于 $B_{\text{rem}}$，则补充随机生成新架构并计算代理指标直至凑足 $B_{\text{rem}}$ 个）。
+   - 对抽中的全部架构执行真实验证集查询，同步刷新 `gbest` 与各粒子状态。
+
+3. **最终测试集评估**
+   - 全部验证集查询完成后，在 `queried_val_archive` 与 `gbest` 中定位真实验证集精度最高的唯一最优架构，对该架构执行一次真实测试集精度查询，作为最终搜索结果输出并持久化保存。

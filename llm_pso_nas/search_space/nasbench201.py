@@ -276,79 +276,83 @@ def mutate_until_unique(
     arch_str: str,
     forbidden: Set[str],
     rng: random.Random,
-    avoid_disconnected: bool = False,
+    avoid_disconnected: bool = True,
+    edge_mutation_prob: float = 1.0 / 6.0,
+    max_steps: int = 1000,
 ) -> Tuple[str, list[EdgeDiff]]:
-    """Randomly mutate `arch_str` until it does not collide with `forbidden`.
+    """Randomly mutate `arch_str` per edge until it avoids `forbidden` (and disconnected cells).
 
     Strategy:
-    1. If `arch_str` is not in `forbidden` (and satisfies connectivity if required), return as-is.
-    2. First try all 24 single-edge random mutations in random order to minimally perturb
-       the LLM's proposed topology.
-    3. If all 1-hop neighbors are already in `forbidden`, try 2-edge random mutations in random order.
-    4. If still colliding, perform multi-step random single-edge walk / full space fallback.
+    1. If `arch_str` is not in `forbidden` (and satisfies connectivity if `avoid_disconnected`),
+       return as-is.
+    2. Otherwise perform iterative neighborhood mutation where each of the 6 edges independently
+       mutates to a distinct operator with probability `edge_mutation_prob` (conditioned on at
+       least 1 edge mutating per step so 0-hop no-ops are skipped without distorting the relative
+       1-hop / 2-hop / multi-hop binomial ratios).
+    3. Disconnected cells (`not has_active_path`) are rejected when `avoid_disconnected=True`;
+       valid candidates still in `forbidden` advance the walk anchor to escape dense queried basins.
+    4. Falls back to `sample_random_arch` after `max_steps` iterations as a finite-time safeguard.
 
     Returns:
         (final_arch_str, diffs_from_original_arch_str_to_final_arch_str)
     """
+    if not (0.0 < edge_mutation_prob <= 1.0):
+        raise ValueError(
+            f"edge_mutation_prob must be in (0, 1], got {edge_mutation_prob}"
+        )
+
     norm_arch = normalize_arch_str(arch_str)
     if norm_arch not in forbidden and (not avoid_disconnected or has_active_path(norm_arch)):
         return norm_arch, []
 
     if len(forbidden) >= TOTAL_ARCHITECTURES:
         raise RuntimeError(
-            f"Cannot deduplicate: all {TOTAL_ARCHITECTURES} NAS-Bench-201 encodings have been queried."
+            f"Cannot deduplicate: all {TOTAL_ARCHITECTURES} NAS-Bench-201 encodings are forbidden."
         )
 
-    base_ops = list(arch_str_to_ops(norm_arch))
+    num_edges = len(EDGES)
+    walk_ops = list(arch_str_to_ops(norm_arch))
+    walk_connected = has_active_path(norm_arch)
 
-    # Phase 1: Shuffled 1-edge mutations (6 * 4 = 24 neighbors)
-    one_hop_choices = [
-        (edge_idx, alt_op)
-        for edge_idx in range(6)
-        for alt_op in NAS_BENCH_201_OPS
-        if alt_op != base_ops[edge_idx]
-    ]
-    rng.shuffle(one_hop_choices)
-    for edge_idx, alt_op in one_hop_choices:
-        cand_ops = list(base_ops)
-        cand_ops[edge_idx] = alt_op
+    for _ in range(max(1, max_steps)):
+        mutated_edges: list[int] = []
+        while not mutated_edges:
+            mutated_edges = [
+                idx for idx in range(num_edges) if rng.random() < edge_mutation_prob
+            ]
+
+        cand_ops = list(walk_ops)
+        for idx in mutated_edges:
+            curr_op = cand_ops[idx]
+            alt_ops = [op for op in NAS_BENCH_201_OPS if op != curr_op]
+            cand_ops[idx] = rng.choice(alt_ops)
+
         cand_arch = ops_to_arch_str(cand_ops)
-        if cand_arch not in forbidden and (not avoid_disconnected or has_active_path(cand_arch)):
+        cand_connected = has_active_path(cand_arch)
+        if avoid_disconnected and not cand_connected:
+            # Do not step from a connected anchor into a dead disconnected cell;
+            # if the initial anchor itself was disconnected, allow walking toward connectivity.
+            if not walk_connected:
+                walk_ops = cand_ops
+            continue
+
+        if cand_arch not in forbidden:
             return cand_arch, diff_architectures(norm_arch, cand_arch)
 
-    # Phase 2: Shuffled 2-edge mutations (C(6,2) * 4 * 4 = 240 neighbors)
-    two_hop_choices = [
-        (i, op_i, j, op_j)
-        for i in range(6)
-        for j in range(i + 1, 6)
-        for op_i in NAS_BENCH_201_OPS
-        if op_i != base_ops[i]
-        for op_j in NAS_BENCH_201_OPS
-        if op_j != base_ops[j]
-    ]
-    rng.shuffle(two_hop_choices)
-    for i, op_i, j, op_j in two_hop_choices:
-        cand_ops = list(base_ops)
-        cand_ops[i] = op_i
-        cand_ops[j] = op_j
-        cand_arch = ops_to_arch_str(cand_ops)
-        if cand_arch not in forbidden and (not avoid_disconnected or has_active_path(cand_arch)):
-            return cand_arch, diff_architectures(norm_arch, cand_arch)
+        walk_ops = cand_ops
+        walk_connected = cand_connected
 
-    # Phase 3: Cumulative random walk fallback
-    walk_ops = list(base_ops)
-    for _ in range(2000):
-        edge_idx = rng.randrange(6)
-        alt_choices = [op for op in NAS_BENCH_201_OPS if op != walk_ops[edge_idx]]
-        walk_ops[edge_idx] = rng.choice(alt_choices)
-        cand_arch = ops_to_arch_str(walk_ops)
-        if cand_arch not in forbidden and (not avoid_disconnected or has_active_path(cand_arch)):
-            return cand_arch, diff_architectures(norm_arch, cand_arch)
-
-    # Phase 4: Guaranteed exhaustive fallback
-    fallback_arch = sample_random_arch(
-        rng=rng, exclude=forbidden, avoid_disconnected=avoid_disconnected
-    )
+    # Guaranteed finite fallback
+    try:
+        fallback_arch = sample_random_arch(
+            rng=rng, exclude=forbidden, avoid_disconnected=avoid_disconnected
+        )
+    except RuntimeError:
+        if not avoid_disconnected:
+            raise
+        fallback_arch = sample_random_arch(
+            rng=rng, exclude=forbidden, avoid_disconnected=False
+        )
     return fallback_arch, diff_architectures(norm_arch, fallback_arch)
 
 

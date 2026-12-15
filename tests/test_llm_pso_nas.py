@@ -104,7 +104,24 @@ class TestNASBench201Space(unittest.TestCase):
         rng = random.Random(123)
         mut_arch, mut_diffs = mutate_until_unique(a, forbidden={a}, rng=rng)
         self.assertNotEqual(mut_arch, a)
-        self.assertEqual(len(mut_diffs), 1)  # Minimal 1-hop mutation when neighbors are free
+        self.assertTrue(has_active_path(mut_arch))
+        self.assertGreaterEqual(len(mut_diffs), 1)
+        self.assertLessEqual(len(mut_diffs), 6)
+
+        # Verify binomial per-edge neighborhood distribution reaches both 1-hop and >=2-hop directly
+        # while strictly rejecting 0-hop no-ops and disconnected cells.
+        hop_counts: dict[int, int] = {}
+        rich = "|nor_conv_3x3~0|+|nor_conv_3x3~0|nor_conv_3x3~1|+|skip_connect~0|nor_conv_3x3~1|nor_conv_3x3~2|"
+        for _ in range(400):
+            cand, d_list = mutate_until_unique(
+                rich, forbidden={rich}, rng=rng, avoid_disconnected=True, edge_mutation_prob=1.0 / 6.0
+            )
+            self.assertNotEqual(cand, rich)
+            self.assertTrue(has_active_path(cand))
+            hop_counts[len(d_list)] = hop_counts.get(len(d_list), 0) + 1
+        self.assertGreater(hop_counts.get(1, 0), 180)  # Majority (~60%) 1-hop
+        self.assertGreater(hop_counts.get(2, 0), 70)   # Substantial (~30%) 2-hop
+        self.assertGreater(hop_counts.get(3, 0), 5)    # Non-zero (~8%) 3-hop
 
 
 class TestLLMClientAndPrompt(unittest.TestCase):
@@ -522,7 +539,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(round2_prompt.count("Proxy Performance (LogParamProxy) Comparison: previous ="), 2)
             for block in round2_prompt.split("### Particle ID: ")[1:]:
                 inertia = block.split("**[Inertia]")[1].split("**[Cognitive]")[0]
-                self.assertIn("1 edge(s) differ:", inertia)
+                self.assertIn(" edge(s) differ:", inertia)
                 self.assertIn("current encoding uses", inertia)
 
             # Verify inertia encoding consistency on all particles
@@ -731,100 +748,62 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 assert p.inertia is not None
                 self.assertNotIn("[System Fallback]", p.inertia.modification_reason)
 
-    def test_evaluated_proxy_archive_eliminates_1hop_deadlock_and_unlocks_2hop(self) -> None:
+    def test_dedup_mutates_only_queried_or_self_and_reuses_proxy_only(self) -> None:
         center_arch = (
             "|nor_conv_1x1~0|+|nor_conv_3x3~0|nor_conv_1x1~1|+"
             "|skip_connect~0|nor_conv_3x3~1|nor_conv_3x3~2|"
         )
-        target_2hop_arch = (
-            "|nor_conv_3x3~0|+|nor_conv_3x3~0|nor_conv_3x3~1|+"
-            "|skip_connect~0|nor_conv_3x3~1|nor_conv_3x3~2|"
+        unqueried_proxy_only = (
+            "|skip_connect~0|+|nor_conv_1x1~0|skip_connect~1|+"
+            "|skip_connect~0|none~1|nor_conv_1x1~2|"
         )
 
-        class AlwaysProposeCenterLLM(BaseLLMClient):
-            def generate(self, user_prompt: str, system_prompt=None) -> LLMResponse:
-                import re
-
-                pids = [
-                    int(m.group(1))
-                    for m in re.finditer(r"### Particle ID:\s*(\d+)", user_prompt)
-                ]
-                return LLMResponse(
-                    content=json.dumps(
-                        {
-                            "particles": [
-                                {
-                                    "particle_id": pid,
-                                    "new_encoding": center_arch,
-                                    "reason": "Propose local optimum center architecture.",
-                                }
-                                for pid in pids
-                            ]
-                        }
-                    )
-                )
-
-        class Valley1HopProxy(BaseProxyEvaluator):
-            """All 24 1-hop neighbors of `center_arch` score low (10.0 < init 100.0) so none pass
-            the pbest proxy gate; 2-hop neighbors score higher (150.0)."""
-
-            def __init__(self) -> None:
-                super().__init__(use_cache=False)
-                self.evaluated_history: list[str] = []
-
-            @property
-            def name(self) -> str:
-                return "Valley1HopProxy"
-
-            def _compute_score(self, arch_str: str) -> float:
-                self.evaluated_history.append(arch_str)
-                dist = len(diff_architectures(center_arch, arch_str))
-                if dist == 0:
-                    return 120.0
-                if dist == 1:
-                    return 10.0  # Fails pbest gate -> never enters queried_val_archive
-                if arch_str == target_2hop_arch:
-                    return 200.0
-                return 100.0
-
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 4 particles * 8 iterations = 32 updates (> 1 center + 24 1-hop neighbors = 25)
-            # Disable budget-fill (`max_true_queries=None`) so 1-hop neighbors are strictly NOT true-queried;
-            # without `evaluated_proxy_archive`, search would spin forever on the 24 unqueried 1-hop neighbors.
             cfg = ExperimentConfig(
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar100"),
                 pso=PSOConfig(
                     num_particles=4,
                     llm_batch_size=4,
-                    max_iters=8,
+                    max_iters=4,
                     enable_early_stopping=False,
                     max_true_queries=None,
                     seed=11,
                     output_dir=tmpdir,
                 ),
             )
-            proxy = Valley1HopProxy()
+            proxy = build_proxy_evaluator("param_count", use_cache=False)
             bench = MockNASBench201Evaluator(dataset="cifar100")
-            opt = LLMPSONASOptimizer(
-                cfg=cfg,
-                proxy_evaluator=proxy,
-                benchmark_evaluator=bench,
-                llm_client=AlwaysProposeCenterLLM(),
-            )
-            opt.run()
+            opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient(seed=11), save_llm_traces=False)
+            opt._initialize_swarm()
 
-            # Every single evaluation across init (4) + 32 updates must be a distinct architecture
-            self.assertEqual(len(proxy.evaluated_history), len(set(proxy.evaluated_history)))
-            self.assertEqual(len(opt.evaluated_proxy_archive), len(proxy.evaluated_history))
-            # Must have exhausted all 24 1-hop neighbors and unlocked Phase 2 (2-hop mutations)!
-            two_hop_seen = [
-                a for a in opt.evaluated_proxy_archive if len(diff_architectures(center_arch, a)) == 2
-            ]
-            self.assertGreater(
-                len(two_hop_seen),
-                0,
-                msg="Expected evaluated_proxy_archive to exhaust 1-hop neighbors and unlock 2-hop mutations!",
-            )
+            # 1. Unqueried proxy-only encoding != current_arch must NOT be mutated and must reuse score
+            opt.evaluated_proxy_archive[unqueried_proxy_only] = 42.5
+            eval_before = proxy.num_evaluations
+            other_current = opt.particles[0].current.arch_str
+            self.assertNotEqual(other_current, unqueried_proxy_only)
+            resolved_arch, resolved_score = opt._resolve_proposal(unqueried_proxy_only, other_current)
+            self.assertEqual(resolved_arch, unqueried_proxy_only)
+            self.assertEqual(resolved_score, 42.5)
+            self.assertEqual(proxy.num_evaluations, eval_before)
+
+            # 2. Unqueried encoding colliding with particle's own current_arch MUST mutate (prevent freeze)
+            mut_from_self, _ = opt._resolve_proposal(unqueried_proxy_only, unqueried_proxy_only)
+            self.assertNotEqual(mut_from_self, unqueried_proxy_only)
+            self.assertNotIn(mut_from_self, bench.queried_val_archive)
+            self.assertTrue(has_active_path(mut_from_self))
+
+            # 3. Already-queried encoding mutates via per-edge binomial step, directly reaching >=2-hop
+            bench.query_validation(center_arch)
+            hops_seen = set()
+            for _ in range(40):
+                cand, _ = opt._resolve_proposal(center_arch, other_current)
+                self.assertNotEqual(cand, center_arch)
+                self.assertNotEqual(cand, other_current)
+                self.assertNotIn(cand, bench.queried_val_archive)
+                self.assertTrue(has_active_path(cand))
+                hops_seen.add(len(diff_architectures(center_arch, cand)))
+            self.assertIn(1, hops_seen)
+            self.assertTrue(any(h >= 2 for h in hops_seen))
 
     def test_proxy_only_proposal_can_pass_another_particles_gate(self) -> None:
         initial = [ops_to_arch_str([op] * 6) for op in NAS_BENCH_201_OPS[1:4]]
@@ -991,182 +970,97 @@ class TestLLMPSOIntegration(unittest.TestCase):
         parsed = parse_llm_batch_proposals(mock_resp.content, [Particle(0, snap, snap)])
         self.assertIn(0, parsed)
 
-    def test_budget_per_iter_fallback_queries_and_default_100_budget(self) -> None:
-        # 1. Default max_true_queries is 100
-        self.assertEqual(PSOConfig().max_true_queries, 100)
+    def test_symmetric_minmax_gate_annealed_prob_and_early_stop_finale(self) -> None:
+        import math
 
-        # 2. When k < budget_per_iter (e.g. k=0 because inflated initial pbest proxy=500.0 locks gate),
-        #    top (budget_per_iter - k) candidates by proxy score are queried, rescuing low-proxy / high-acc arch!
-        optimal_low_proxy_arch = (
-            "|nor_conv_3x3~0|+|nor_conv_1x1~0|nor_conv_3x3~1|+"
-            "|skip_connect~0|nor_conv_3x3~1|nor_conv_1x1~2|"
-        )
-        other_cands = [
-            "|nor_conv_3x3~0|+|skip_connect~0|nor_conv_3x3~1|+|skip_connect~0|nor_conv_1x1~1|nor_conv_3x3~2|",
-            "|skip_connect~0|+|nor_conv_3x3~0|none~1|+|nor_conv_1x1~0|skip_connect~1|nor_conv_3x3~2|",
-            "|avg_pool_3x3~0|+|avg_pool_3x3~0|none~1|+|skip_connect~0|none~1|avg_pool_3x3~2|",
-        ]
-        batch_proposals = [optimal_low_proxy_arch] + other_cands
+        # 1. Default max_true_queries is 100 and dedup_mutation_prob is 1/6
+        default_cfg = PSOConfig()
+        self.assertEqual(default_cfg.max_true_queries, 100)
+        self.assertAlmostEqual(default_cfg.dedup_mutation_prob, 1.0 / 6.0, places=6)
 
-        class FixedBatchLLM(BaseLLMClient):
-            def generate(self, user_prompt: str, system_prompt=None) -> LLMResponse:
-                import re
-
-                pids = [
-                    int(m.group(1))
-                    for m in re.finditer(r"### Particle ID:\s*(\d+)", user_prompt)
-                ]
-                return LLMResponse(
-                    content=json.dumps(
-                        {
-                            "particles": [
-                                {
-                                    "particle_id": pid,
-                                    "new_encoding": batch_proposals[idx % len(batch_proposals)],
-                                    "reason": "Testing budget_per_iter fallback ranking.",
-                                }
-                                for idx, pid in enumerate(pids)
-                            ]
-                        }
-                    )
-                )
-
-        class InflatedInitProxy(BaseProxyEvaluator):
-            """Initial particles get inflated proxy=500.0; post-init optimal arch gets 155.0 (below 500.0
-            gate, but #1 among the round's unqueried candidates: 155 > 140 > 120 > 80)."""
-
-            def __init__(self) -> None:
-                super().__init__(use_cache=False)
-                self.score_map = {
-                    optimal_low_proxy_arch: 155.0,
-                    other_cands[0]: 140.0,
-                    other_cands[1]: 120.0,
-                    other_cands[2]: 80.0,
-                }
-
-            @property
-            def name(self) -> str:
-                return "InflatedInitProxy"
-
-            def _compute_score(self, arch_str: str) -> float:
-                return self.score_map.get(arch_str, 500.0)
-
-        class ControlledOracle(MockNASBench201Evaluator):
-            def _query_validation_impl(self, norm_arch: str) -> float:
-                if norm_arch == optimal_low_proxy_arch:
-                    return 96.5
-                if norm_arch == other_cands[0]:
-                    return 92.0
-                return 70.0
-
+        # 2. Exact mathematical verification of `_compute_query_probability` & `_decide_true_query`
         with tempfile.TemporaryDirectory() as tmpdir:
-            cfg_rescue = ExperimentConfig(
+            cfg = ExperimentConfig(
+                proxy=ProxyConfig(proxy_name="param_count"),
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
-                pso=PSOConfig(
-                    num_particles=4,
-                    llm_batch_size=4,
-                    max_iters=1,
-                    enable_early_stopping=False,
-                    max_true_queries=100,
-                    budget_per_iter=2,
-                    seed=1234,  # Ensure initial 4 random particles don't include optimal_low_proxy_arch
-                    output_dir=tmpdir,
-                ),
+                pso=PSOConfig(num_particles=10, max_true_queries=100, seed=42, output_dir=tmpdir),
             )
-            opt_rescue = LLMPSONASOptimizer(
-                cfg=cfg_rescue,
-                proxy_evaluator=InflatedInitProxy(),
-                benchmark_evaluator=ControlledOracle(dataset="cifar10"),
-                llm_client=FixedBatchLLM(),
-            )
-            res_rescue = opt_rescue.run()
-
-            # k=0 passed the 500.0 gate, so exactly top (2 - 0) = 2 candidates (155.0 and 140.0) must be queried!
-            self.assertEqual(res_rescue.history[0].ref_budget_this_iter, 2)
-            self.assertEqual(res_rescue.history[0].num_fallback_queries_this_iter, 2)
-            self.assertEqual(res_rescue.history[0].num_true_queries_this_iter, 2)
-            self.assertEqual(res_rescue.best_arch, optimal_low_proxy_arch)
-            self.assertAlmostEqual(res_rescue.best_val_acc, 96.5, places=4)
-            # Particle 0's pbest must now be unlocked (proxy reset from 500.0 -> 155.0 with val=96.5%)
-            p0 = res_rescue.final_particles[0]
-            self.assertEqual(p0.current.true_val_acc, 96.5)
-            assert p0.inertia is not None
-            self.assertEqual(p0.inertia.new_true_val_acc, 96.5)
-            self.assertEqual(p0.pbest.proxy_score, 155.0)
-            self.assertEqual(p0.pbest.true_val_acc, 96.5)
-
-        # 3. When k > budget_per_iter, all k gate-passing particles are still queried;
-        #    both full and early-stopped runs use the full 100 budget.
-        class RisingProxy(BaseProxyEvaluator):
-            def __init__(self) -> None:
-                super().__init__(use_cache=False)
-                self.n = 0
-
-            @property
-            def name(self) -> str:
-                return "RisingProxy"
-
-            def _compute_score(self, arch_str: str) -> float:
-                self.n += 1
-                # Iter 1 (calls 5..8) scores 200.0 > init 50.0 (all k=4 pass gate even when ref=2);
-                # subsequent calls score 10.0 < pbest so fallback fills remaining budget.
-                if self.n <= 4:
-                    return 50.0
-                if self.n <= 8:
-                    return 200.0
-                return 10.0
-
-        with tempfile.TemporaryDirectory() as tmpdir_k:
-            cfg_k = ExperimentConfig(
-                benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
-                pso=PSOConfig(
-                    num_particles=4,
-                    llm_batch_size=4,
-                    max_iters=1,
-                    enable_early_stopping=False,
-                    max_true_queries=100,
-                    budget_per_iter=2,
-                    seed=42,
-                    output_dir=tmpdir_k,
-                ),
-            )
-            res_k = LLMPSONASOptimizer(
-                cfg=cfg_k,
-                proxy_evaluator=RisingProxy(),
+            opt = LLMPSONASOptimizer(
+                cfg=cfg,
+                proxy_evaluator=build_proxy_evaluator("param_count"),
                 benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
-                llm_client=ScriptedDuplicateLLM(),
-            ).run()
-            # k=4 > ref=2 -> all 4 gate-passing particles queried, 0 fallback queries
-            self.assertEqual(res_k.history[0].num_true_queries_this_iter, 4)
-            self.assertEqual(res_k.history[0].num_fallback_queries_this_iter, 0)
+                llm_client=MockLLMClient(seed=42),
+                save_llm_traces=False,
+            )
+            opt._initialize_swarm()
+            # Consume 45 extra queries -> 55 used total, remaining = 45 / 90 -> r_B = 0.50
+            all_cands = [
+                ops_to_arch_str(ops) for ops in itertools.product(NAS_BENCH_201_OPS, repeat=6)
+            ]
+            for arch in all_cands:
+                if opt.benchmark.num_unique_queries >= 55:
+                    break
+                if arch not in opt.benchmark.queried_val_archive:
+                    opt.benchmark.query_validation(arch)
+            self.assertEqual(opt.benchmark.num_unique_queries, 55)
 
+            # At r_B = 0.50: r_B^0.35 = 0.5^0.35, T = 0.08 + 0.27 * 0.5 = 0.215
+            # Case A (valley mediocre jump: curr=30 -> new=102, pbest=174)
+            p_valley = opt._compute_query_probability(30.0, 102.0, 174.0)
+            expected_valley = (0.5 ** 0.35) * math.sqrt(0.5) * math.exp(-(72.0 / 174.0) / 0.215)
+            self.assertAlmostEqual(p_valley, expected_valley, places=6)
+            self.assertLess(p_valley, 0.10)
+
+            # Case B (elite fine-tune: curr=170 -> new=172, pbest=174)
+            p_elite = opt._compute_query_probability(170.0, 172.0, 174.0)
+            expected_elite = (0.5 ** 0.35) * math.sqrt(0.5) * math.exp(-(2.0 / 174.0) / 0.215)
+            self.assertAlmostEqual(p_elite, expected_elite, places=6)
+            self.assertGreater(p_elite, 0.50)
+
+            # Case C (inverted regime curr > pbest: pbest=146, new=157, curr=186 -> d=0!)
+            p_inv = opt._compute_query_probability(186.0, 157.0, 146.0)
+            expected_inv = (0.5 ** 0.35) * math.sqrt((157.0 - 146.0) / (186.0 - 146.0))
+            self.assertAlmostEqual(p_inv, expected_inv, places=6)
+            # Deterministic gates outside (min, max]
+            self.assertEqual(opt._decide_true_query(186.0, 190.0, 146.0), (True, False))
+            self.assertEqual(opt._decide_true_query(186.0, 146.0, 146.0), (False, False))
+            self.assertEqual(opt._decide_true_query(186.0, 120.0, 146.0), (False, False))
+
+            # Case D (disconnected current=-1e9 protection: must NOT inflate p to ~1.0)
+            p_disc = opt._compute_query_probability(-1e9, 80.0, 174.0)
+            self.assertLess(p_disc, 0.06)
+
+        # 3. End-of-iteration mandatory backfill is disabled (no forced queries when s_new <= min),
+        #    while early-stop budget finale still spends remaining budget up to 100!
         class ConstantAccOracle(MockNASBench201Evaluator):
             def _query_validation_impl(self, norm_arch: str) -> float:
                 return 80.0
 
-        with tempfile.TemporaryDirectory() as tmpdir_full, tempfile.TemporaryDirectory() as tmpdir_es:
-            # Full 15 iterations (no early stopping) with default budget=100 -> uses all 100 queries
-            cfg_full = ExperimentConfig(
+        with tempfile.TemporaryDirectory() as tmpdir_no_fill, tempfile.TemporaryDirectory() as tmpdir_es:
+            cfg_no_fill = ExperimentConfig(
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
                     num_particles=16,
                     llm_batch_size=8,
-                    max_iters=15,
+                    max_iters=4,
                     enable_early_stopping=False,
+                    max_true_queries=100,
                     seed=42,
-                    output_dir=tmpdir_full,
+                    output_dir=tmpdir_no_fill,
                 ),
             )
-            res_full = LLMPSONASOptimizer(
-                cfg=cfg_full,
+            res_no_fill = LLMPSONASOptimizer(
+                cfg=cfg_no_fill,
                 proxy_evaluator=FlatProxyEvaluator(),
                 benchmark_evaluator=ConstantAccOracle(dataset="cifar10"),
                 llm_client=ScriptedDuplicateLLM(),
             ).run()
-            self.assertEqual(res_full.total_iterations_run, 15)
-            self.assertEqual(res_full.total_unique_true_queries, 100)
+            self.assertEqual(res_no_fill.total_iterations_run, 4)
+            # No per-iteration mandatory fallback queries occur when all post-init proposals score 10 <= min
+            self.assertEqual(res_no_fill.total_unique_true_queries, 16)
+            self.assertTrue(all(h.num_true_queries_this_iter == 0 for h in res_no_fill.history))
 
-            # Stop LLM work at iter 6 and spend the remainder on historical proxy-only candidates.
+            # When early stopping triggers at iter 6, `_fill_early_stop_budget` spends remaining 84 queries
             cfg_es_budget = ExperimentConfig(
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
@@ -1176,6 +1070,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     enable_early_stopping=True,
                     warmup_iters=4,
                     early_stop_patience=2,
+                    max_true_queries=100,
                     seed=42,
                     output_dir=tmpdir_es,
                 ),
@@ -1191,16 +1086,81 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertIn("early_stopping", res_es_budget.stop_reason)
             self.assertEqual(res_es_budget.total_unique_true_queries, 100)
             self.assertEqual(opt_es.benchmark.total_val_query_calls, 100)
-            self.assertEqual(opt_es.proxy.num_evaluations, 16 * 7)
-            self.assertEqual(len(opt_es.proxy_only_archive), 12)
             self.assertEqual(len(opt_es.llm_traces), 12)
             last = res_es_budget.history[-1]
-            self.assertGreater(last.num_archive_queries_this_iter, 16)
+            self.assertEqual(last.num_archive_queries_this_iter, 84)
             self.assertEqual(last.total_unique_true_queries, 100)
             self.assertEqual(16 + sum(h.num_true_queries_this_iter for h in res_es_budget.history), 100)
             ckpt = json.loads((Path(tmpdir_es) / "checkpoint.json").read_text())
             self.assertEqual(ckpt["queried_val_archive"], opt_es.benchmark.queried_val_archive)
             self.assertEqual(ckpt["history"][-1]["total_unique_true_queries"], 100)
+
+    def test_multi_round_valley_accept_and_probabilistic_climb_unlocks_pbest(self) -> None:
+        init_arch = ops_to_arch_str(["nor_conv_3x3"] * 6)
+        valley_arch = ops_to_arch_str(["skip_connect"] * 6)
+        inverted_opt_arch = ops_to_arch_str(["nor_conv_3x3"] * 5 + ["nor_conv_1x1"])
+        high_fp_arch = ops_to_arch_str(["skip_connect"] + ["nor_conv_3x3"] * 5)
+        below_both_arch = ops_to_arch_str(["avg_pool_3x3"] * 5 + ["skip_connect"])
+
+        proxy_scores = {
+            init_arch: 180.0,
+            valley_arch: 120.0,
+            inverted_opt_arch: 174.0,
+            high_fp_arch: 192.0,
+            below_both_arch: 150.0,
+        }
+        true_accs = {
+            init_arch: 90.0,
+            valley_arch: 82.0,
+            inverted_opt_arch: 95.5,
+            high_fp_arch: 89.0,
+            below_both_arch: 84.0,
+        }
+        round_moves = [valley_arch, inverted_opt_arch, high_fp_arch, below_both_arch]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = ExperimentConfig(
+                pso=PSOConfig(
+                    num_particles=1,
+                    llm_batch_size=1,
+                    max_iters=4,
+                    enable_early_stopping=False,
+                    max_true_queries=100,
+                    seed=1,  # First uniform draw in round 2 is < ~0.88 prob
+                    output_dir=tmpdir,
+                )
+            )
+            proxy = FlatProxyEvaluator()
+            bench = MockNASBench201Evaluator()
+            opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient(seed=1), save_llm_traces=False)
+            replies = [
+                LLMResponse(json.dumps([{"particle_id": 0, "new_encoding": arch, "reason": "step"}]))
+                for arch in round_moves
+            ]
+            with (
+                patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=[init_arch]),
+                patch.object(proxy, "_compute_score", side_effect=proxy_scores.__getitem__),
+                patch.object(bench, "_query_validation_impl", side_effect=true_accs.__getitem__),
+                patch.object(opt.llm, "generate", side_effect=replies),
+            ):
+                res = opt.run()
+
+            # Round 1: 120 <= min(180, 180) -> accept only (0 queries)
+            self.assertEqual(res.history[0].num_true_queries_this_iter, 0)
+            self.assertIn(valley_arch, opt.proxy_only_archive)
+            # Round 2: 120 < 174 <= 180 -> probabilistic query triggers, unlocking 95.5% pbest & gbest!
+            self.assertEqual(res.history[1].num_true_queries_this_iter, 1)
+            self.assertEqual(res.history[1].num_prob_queries_this_iter, 1)
+            self.assertEqual(res.history[1].gbest_arch, inverted_opt_arch)
+            self.assertEqual(res.history[1].gbest_val_acc, 95.5)
+            # Round 3: 192 > max(174, 174) -> deterministic query (direct=1, prob=0); pbest stays 174 (95.5%)
+            self.assertEqual(res.history[2].num_true_queries_this_iter, 1)
+            self.assertEqual(res.history[2].num_prob_queries_this_iter, 0)
+            # Round 4: curr=192 > pbest=174; 150 <= min(174, 192) -> accept only (0 queries, no budget leak)
+            self.assertEqual(res.history[3].num_true_queries_this_iter, 0)
+            self.assertEqual(res.final_particles[0].pbest.arch_str, inverted_opt_arch)
+            self.assertIsNone(res.final_particles[0].current.true_val_acc)
+            self.assertEqual(res.total_unique_true_queries, 3)
 
     def test_prompt_includes_dataset_input_resolutions_without_benchmark_leak(self) -> None:
         from llm_pso_nas.particle import ArchSnapshot, Particle
