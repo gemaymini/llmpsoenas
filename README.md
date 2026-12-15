@@ -57,7 +57,7 @@ python main.py \
   --num-particles 10 \
   --llm-batch-size 2 \
   --max-iters 20 \
-  --warmup-iters 10 \
+  --warmup-iters 12 \
   --patience 3 \
   --seed 42 \
   --num-runs 5 \

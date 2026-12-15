@@ -948,7 +948,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
         self.assertEqual(default_pso.num_particles, 10)
         self.assertEqual(default_pso.llm_batch_size, 2)
         self.assertEqual(default_pso.max_iters, 20)
-        self.assertEqual(default_pso.warmup_iters, 10)
+        self.assertEqual(default_pso.warmup_iters, 12)
         self.assertEqual(default_pso.early_stop_patience, 3)
 
         cli_defaults = _build_arg_parser().parse_args([])
@@ -957,7 +957,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
         self.assertEqual(cli_defaults.num_particles, 10)
         self.assertEqual(cli_defaults.llm_batch_size, 2)
         self.assertEqual(cli_defaults.max_iters, 20)
-        self.assertEqual(cli_defaults.warmup_iters, 10)
+        self.assertEqual(cli_defaults.warmup_iters, 12)
         self.assertEqual(cli_defaults.patience, 3)
 
         with patch.object(LLMConfig, "model", "custom-ds-model"), patch.object(

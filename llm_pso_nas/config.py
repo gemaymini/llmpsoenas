@@ -176,7 +176,7 @@ class PSOConfig:
     max_iters: int = 20
     # Early stopping with k-round warmup (first warmup_iters rounds are excluded from patience counting)
     enable_early_stopping: bool = True
-    warmup_iters: int = 10
+    warmup_iters: int = 12
     early_stop_patience: int = 3
     early_stop_min_delta: float = 1e-6
     # Total budget of unique true performance queries across init + search (default: 100; None/<=0 = unlimited).
