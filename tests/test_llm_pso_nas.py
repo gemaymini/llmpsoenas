@@ -970,13 +970,16 @@ class TestLLMPSOIntegration(unittest.TestCase):
         parsed = parse_llm_batch_proposals(mock_resp.content, [Particle(0, snap, snap)])
         self.assertIn(0, parsed)
 
-    def test_symmetric_minmax_gate_annealed_prob_and_early_stop_finale(self) -> None:
+    def test_dual_truth_pbest_gbest_gate_annealed_prob_and_early_stop_finale(self) -> None:
         import math
 
-        # 1. Default max_true_queries is 100 and dedup_mutation_prob is 1/6
+        # 1. Default max_true_queries is 100, dedup_mutation_prob is 1/6, query_prob_delta is 0.15
         default_cfg = PSOConfig()
         self.assertEqual(default_cfg.max_true_queries, 100)
         self.assertAlmostEqual(default_cfg.dedup_mutation_prob, 1.0 / 6.0, places=6)
+        self.assertAlmostEqual(default_cfg.query_prob_delta, 0.15, places=6)
+        with self.assertRaises(ValueError):
+            PSOConfig(query_prob_delta=-0.01)
 
         # 2. Exact mathematical verification of `_compute_query_probability` & `_decide_true_query`
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1004,33 +1007,76 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     opt.benchmark.query_validation(arch)
             self.assertEqual(opt.benchmark.num_unique_queries, 55)
 
-            # At r_B = 0.50: r_B^0.35 = 0.5^0.35, T = 0.08 + 0.27 * 0.5 = 0.215
-            # Case A (valley mediocre jump: curr=30 -> new=102, pbest=174)
-            p_valley = opt._compute_query_probability(30.0, 102.0, 174.0)
-            expected_valley = (0.5 ** 0.35) * math.sqrt(0.5) * math.exp(-(72.0 / 174.0) / 0.215)
-            self.assertAlmostEqual(p_valley, expected_valley, places=6)
-            self.assertLess(p_valley, 0.10)
+            # At r_B = 0.50: r_B^0.35 = 0.5^0.35, T = 0.08 + 0.27 * 0.5 = 0.215, delta = 0.15
+            # Case A (lagging particle mediocre jump: pbest=60, new=90, gbest=180 -> d_gb = 90/180 = 0.5)
+            p_lag = opt._compute_query_probability(new_score=90.0, pbest_score=60.0, gbest_score=180.0)
+            expected_lag = (0.5 ** 0.35) * math.exp(-0.5 / 0.215)
+            self.assertAlmostEqual(p_lag, expected_lag, places=6)
+            self.assertLess(p_lag, 0.10)
+            # Lagging particle failing to improve over pbest <= s_floor_g (153.0) gets exact 0.0
+            self.assertEqual(opt._compute_query_probability(60.0, 60.0, 180.0), 0.0)
+            self.assertEqual(opt._decide_true_query(60.0, 60.0, 180.0), (False, False))
 
-            # Case B (elite fine-tune: curr=170 -> new=172, pbest=174)
-            p_elite = opt._compute_query_probability(170.0, 172.0, 174.0)
-            expected_elite = (0.5 ** 0.35) * math.sqrt(0.5) * math.exp(-(2.0 / 174.0) / 0.215)
-            self.assertAlmostEqual(p_elite, expected_elite, places=6)
-            self.assertGreater(p_elite, 0.50)
-
-            # Case C (inverted regime curr > pbest: pbest=146, new=157, curr=186 -> d=0!)
-            p_inv = opt._compute_query_probability(186.0, 157.0, 146.0)
-            expected_inv = (0.5 ** 0.35) * math.sqrt((157.0 - 146.0) / (186.0 - 146.0))
+            # Case B (proxy-inverted regime gbest < pbest: gbest=156, new=157, pbest=172 -> d_gb = 0!)
+            # Previously blocked when current was 171.3; now independent of current and high-priority!
+            p_inv = opt._compute_query_probability(new_score=157.0, pbest_score=172.0, gbest_score=156.0)
+            expected_inv = 0.5 ** 0.35
             self.assertAlmostEqual(p_inv, expected_inv, places=6)
-            # Deterministic gates outside (min, max]
-            self.assertEqual(opt._decide_true_query(186.0, 190.0, 146.0), (True, False))
-            self.assertEqual(opt._decide_true_query(186.0, 146.0, 146.0), (False, False))
-            self.assertEqual(opt._decide_true_query(186.0, 120.0, 146.0), (False, False))
+            self.assertGreater(p_inv, 0.75)
 
-            # Case D (disconnected current=-1e9 protection: must NOT inflate p to ~1.0)
-            p_disc = opt._compute_query_probability(-1e9, 80.0, 174.0)
-            self.assertLess(p_disc, 0.06)
+            # Case C (near-lower-bound tolerance tail: pbest=175, gbest=188 -> s_low=175, s_floor_g=159.8)
+            # Candidate new=174.04 (< min(pbest, gbest)) is rescued smoothly without needing low current!
+            s_floor_g = 188.0 * (1.0 - 0.15)
+            u_tail = (174.04 - s_floor_g) / (175.0 - s_floor_g)
+            d_low = (175.0 - 174.04) / 175.0
+            d_gb = (188.0 - 174.04) / 188.0
+            p_tail = opt._compute_query_probability(new_score=174.04, pbest_score=175.0, gbest_score=188.0)
+            expected_tail = (0.5 ** 0.35) * math.sqrt(u_tail) * math.exp(-(d_low + d_gb) / 0.215)
+            self.assertAlmostEqual(p_tail, expected_tail, places=6)
+            self.assertGreater(p_tail, 0.50)
 
-        # 3. End-of-iteration mandatory backfill is disabled (no forced queries when s_new <= min),
+            # Exact continuity at s_new == s_low (175.0) and hard cutoff at s_new <= s_floor_g (159.8)
+            p_at_low = opt._compute_query_probability(175.0, 175.0, 188.0)
+            p_just_above_low = opt._compute_query_probability(175.0 + 1e-7, 175.0, 188.0)
+            self.assertAlmostEqual(p_at_low, p_just_above_low, places=5)
+            self.assertEqual(opt._compute_query_probability(s_floor_g, 175.0, 188.0), 0.0)
+            self.assertEqual(opt._decide_true_query(120.0, 175.0, 188.0), (False, False))
+            self.assertEqual(opt._decide_true_query(190.0, 175.0, 188.0), (True, False))
+
+            # Case D (disconnected sentinel protection & mirror symmetry for lower-is-better proxies)
+            self.assertEqual(opt._compute_query_probability(-1e9, 175.0, 188.0), 0.0)
+            self.assertEqual(opt._compute_query_probability(-1e9, -1e9, -1e9), 0.0)
+            p_from_disc_pb = opt._compute_query_probability(180.0, -1e9, 188.0)
+            self.assertGreater(p_from_disc_pb, 0.40)
+
+            class LossViewProxy(BaseProxyEvaluator):
+                @property
+                def name(self) -> str:
+                    return "LossView"
+
+                @property
+                def higher_is_better(self) -> bool:
+                    return False
+
+                def _compute_score(self, arch_str: str) -> float:
+                    return 0.0
+
+            opt_loss = LLMPSONASOptimizer(
+                cfg=cfg,
+                proxy_evaluator=LossViewProxy(),
+                benchmark_evaluator=opt.benchmark,
+                llm_client=MockLLMClient(seed=42),
+                save_llm_traces=False,
+            )
+            self.assertAlmostEqual(
+                opt_loss._compute_query_probability(-174.04, -175.0, -188.0),
+                p_tail,
+                places=6,
+            )
+            self.assertEqual(opt_loss._decide_true_query(-190.0, -175.0, -188.0), (True, False))
+            self.assertEqual(opt_loss._decide_true_query(-120.0, -175.0, -188.0), (False, False))
+
+        # 3. End-of-iteration mandatory backfill is disabled (no forced queries below floor),
         #    while early-stop budget finale still spends remaining budget up to 100!
         class ConstantAccOracle(MockNASBench201Evaluator):
             def _query_validation_impl(self, norm_arch: str) -> float:
@@ -1056,7 +1102,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 llm_client=ScriptedDuplicateLLM(),
             ).run()
             self.assertEqual(res_no_fill.total_iterations_run, 4)
-            # No per-iteration mandatory fallback queries occur when all post-init proposals score 10 <= min
+            # No post-init queries occur when all proposals score 10 <= min/floor (gbest=100, floor=85)
             self.assertEqual(res_no_fill.total_unique_true_queries, 16)
             self.assertTrue(all(h.num_true_queries_this_iter == 0 for h in res_no_fill.history))
 
@@ -1095,28 +1141,28 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(ckpt["queried_val_archive"], opt_es.benchmark.queried_val_archive)
             self.assertEqual(ckpt["history"][-1]["total_unique_true_queries"], 100)
 
-    def test_multi_round_valley_accept_and_probabilistic_climb_unlocks_pbest(self) -> None:
+    def test_dual_truth_gate_unlocks_sub_anchor_optimum_without_valley_detour(self) -> None:
         init_arch = ops_to_arch_str(["nor_conv_3x3"] * 6)
         valley_arch = ops_to_arch_str(["skip_connect"] * 6)
         inverted_opt_arch = ops_to_arch_str(["nor_conv_3x3"] * 5 + ["nor_conv_1x1"])
         high_fp_arch = ops_to_arch_str(["skip_connect"] + ["nor_conv_3x3"] * 5)
-        below_both_arch = ops_to_arch_str(["avg_pool_3x3"] * 5 + ["skip_connect"])
+        below_floor_arch = ops_to_arch_str(["avg_pool_3x3"] * 5 + ["skip_connect"])
 
         proxy_scores = {
             init_arch: 180.0,
-            valley_arch: 120.0,
-            inverted_opt_arch: 174.0,
-            high_fp_arch: 192.0,
-            below_both_arch: 150.0,
+            inverted_opt_arch: 174.0,  # Within (1 - 0.15) * 180 = 153 tolerance band, even when curr==pbest==gbest!
+            valley_arch: 120.0,        # <= 174 * 0.85 = 147.9 -> hard rejected (0 queries)
+            high_fp_arch: 192.0,       # > max(174, 174) -> deterministic query
+            below_floor_arch: 140.0,   # <= 174 * 0.85 = 147.9 -> hard rejected even when curr=192!
         }
         true_accs = {
             init_arch: 90.0,
-            valley_arch: 82.0,
             inverted_opt_arch: 95.5,
+            valley_arch: 82.0,
             high_fp_arch: 89.0,
-            below_both_arch: 84.0,
+            below_floor_arch: 84.0,
         }
-        round_moves = [valley_arch, inverted_opt_arch, high_fp_arch, below_both_arch]
+        round_moves = [inverted_opt_arch, valley_arch, high_fp_arch, below_floor_arch]
 
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = ExperimentConfig(
@@ -1126,7 +1172,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     max_iters=4,
                     enable_early_stopping=False,
                     max_true_queries=100,
-                    seed=1,  # First uniform draw in round 2 is < ~0.88 prob
+                    seed=1,  # Uniform draw in round 1 is ~0.13 < ~0.77 tolerance-band prob
                     output_dir=tmpdir,
                 )
             )
@@ -1145,18 +1191,18 @@ class TestLLMPSOIntegration(unittest.TestCase):
             ):
                 res = opt.run()
 
-            # Round 1: 120 <= min(180, 180) -> accept only (0 queries)
-            self.assertEqual(res.history[0].num_true_queries_this_iter, 0)
+            # Round 1: pbest=gbest=180, new=174 in tolerance band (153, 180] -> queried directly on Round 1!
+            self.assertEqual(res.history[0].num_true_queries_this_iter, 1)
+            self.assertEqual(res.history[0].num_prob_queries_this_iter, 1)
+            self.assertEqual(res.history[0].gbest_arch, inverted_opt_arch)
+            self.assertEqual(res.history[0].gbest_val_acc, 95.5)
+            # Round 2: 120 <= 174 * 0.85 (147.9) -> accept only (0 queries)
+            self.assertEqual(res.history[1].num_true_queries_this_iter, 0)
             self.assertIn(valley_arch, opt.proxy_only_archive)
-            # Round 2: 120 < 174 <= 180 -> probabilistic query triggers, unlocking 95.5% pbest & gbest!
-            self.assertEqual(res.history[1].num_true_queries_this_iter, 1)
-            self.assertEqual(res.history[1].num_prob_queries_this_iter, 1)
-            self.assertEqual(res.history[1].gbest_arch, inverted_opt_arch)
-            self.assertEqual(res.history[1].gbest_val_acc, 95.5)
-            # Round 3: 192 > max(174, 174) -> deterministic query (direct=1, prob=0); pbest stays 174 (95.5%)
+            # Round 3: 192 > max(174, 174) -> deterministic query (direct=1, prob=0); pbest/gbest stay 174 (95.5%)
             self.assertEqual(res.history[2].num_true_queries_this_iter, 1)
             self.assertEqual(res.history[2].num_prob_queries_this_iter, 0)
-            # Round 4: curr=192 > pbest=174; 150 <= min(174, 192) -> accept only (0 queries, no budget leak)
+            # Round 4: curr=192 > pbest=gbest=174; 140 <= 147.9 -> 0 queries (unverified/failed curr=192 ignored!)
             self.assertEqual(res.history[3].num_true_queries_this_iter, 0)
             self.assertEqual(res.final_particles[0].pbest.arch_str, inverted_opt_arch)
             self.assertIsNone(res.final_particles[0].current.true_val_acc)

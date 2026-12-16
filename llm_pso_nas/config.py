@@ -184,7 +184,8 @@ class PSOConfig:
     max_true_queries: Optional[int] = 100
     # Per-edge mutation probability when deduplicating an already-queried (or self-colliding) encoding
     dedup_mutation_prob: float = 1.0 / 6.0
-    # Budget-annealed query probability parameters for proposals in (min(pbest, curr), max(pbest, curr)]
+    # Budget-annealed query probability parameters for the (pbest, gbest) dual-truth-anchored gate
+    query_prob_delta: float = 0.15
     query_prob_alpha: float = 0.5
     query_prob_kappa: float = 0.35
     query_prob_tau_min: float = 0.08
@@ -205,6 +206,10 @@ class PSOConfig:
         if not (0.0 < self.dedup_mutation_prob <= 1.0):
             raise ValueError(
                 f"dedup_mutation_prob must be in (0, 1], got {self.dedup_mutation_prob}"
+            )
+        if self.query_prob_delta < 0.0:
+            raise ValueError(
+                f"query_prob_delta must be >= 0.0, got {self.query_prob_delta}"
             )
 
     @classmethod

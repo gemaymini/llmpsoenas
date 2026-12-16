@@ -324,11 +324,13 @@ class LLMPSONASOptimizer:
             queried (or collides with the particle's current position), apply per-edge small-probability
             random neighborhood mutation until reaching an unqueried connected encoding. Proxy-only
             encodings are accepted without mutation and reuse cached proxy scores.
-         c) Three-way query gate using `min(pbest, current)` and `max(pbest, current)` proxy scores:
-            - Better than `max(pbest, current)` -> accept and query true validation performance;
-            - Worse than or equal to `min(pbest, current)` -> accept only (no true query);
-            - Strictly between `min` and `max` -> accept, and query true validation performance
-              with budget-annealed probability `p` (updating pbest & gbest when queried).
+         c) Dual-truth-anchored query gate using validated `pbest` and `gbest` proxy scores
+            (without relying on unverified `current` proxy scores):
+            - Better than `max(pbest, gbest)` -> accept and deterministically query true validation performance;
+            - Inside `[min(pbest, gbest), max(pbest, gbest)]` or within the `delta`-tolerance band
+              above `(1 - delta) * gbest` -> accept, and query true validation performance with
+              budget-annealed probability `p` (updating pbest & gbest when queried);
+            - Below the tolerance floor -> accept only (no true query).
       4. Support early stopping with k-round warmup (first k rounds excluded from patience).
       5. After search terminates, select the architecture with highest true validation accuracy
          and query its true test set accuracy as the final reported result.
@@ -393,12 +395,12 @@ class LLMPSONASOptimizer:
 
     def _compute_query_probability(
         self,
-        curr_score: float,
         new_score: float,
         pbest_score: float,
+        gbest_score: float,
     ) -> float:
-        """Compute budget-annealed query probability `p` for proposals strictly between
-        `min(pbest, current)` and `max(pbest, current)` in proxy quality."""
+        """Compute budget-annealed query probability `p` under the `(pbest, gbest)` dual-truth gate
+        for proposals not exceeding the deterministic upper anchor."""
         max_q = self.cfg.pso.max_true_queries
         if max_q is None:
             r_b = 1.0
@@ -409,45 +411,80 @@ class LLMPSONASOptimizer:
             search_budget = max(1, max_q - len(self.particles))
             r_b = min(1.0, max(0.0, rem_budget / float(search_budget)))
 
-        if self.proxy.higher_is_better:
-            s_low = min(pbest_score, curr_score)
-            s_high = max(pbest_score, curr_score)
-            if not (s_low < new_score <= s_high):
-                return 0.0
-            s_low_eff = max(s_low, 0.0)
-            if new_score <= s_low_eff or s_high <= s_low_eff:
-                return 0.0
-            u = (new_score - s_low_eff) / (s_high - s_low_eff)
-            d = max(0.0, pbest_score - new_score) / (abs(pbest_score) + 1e-8)
-        else:
-            best_ref = min(pbest_score, curr_score)
-            worst_ref = max(pbest_score, curr_score)
-            if not (best_ref <= new_score < worst_ref):
-                return 0.0
-            disc_cap = abs(getattr(self.cfg.proxy, "disconnected_score", 1e9)) * 0.1
-            worst_eff = min(worst_ref, disc_cap) if disc_cap > 0 else worst_ref
-            if new_score >= worst_eff or best_ref >= worst_eff:
-                return 0.0
-            u = (worst_eff - new_score) / (worst_eff - best_ref)
-            d = max(0.0, new_score - pbest_score) / (abs(pbest_score) + 1e-8)
-
+        delta = self.cfg.pso.query_prob_delta
+        alpha = self.cfg.pso.query_prob_alpha
+        kappa = self.cfg.pso.query_prob_kappa
         tau_min = self.cfg.pso.query_prob_tau_min
         tau_max = self.cfg.pso.query_prob_tau_max
         temp = max(1e-8, tau_min + (tau_max - tau_min) * r_b)
-        prob = (
-            (r_b ** self.cfg.pso.query_prob_kappa)
-            * (u ** self.cfg.pso.query_prob_alpha)
-            * math.exp(-d / temp)
-        )
+        disc_mag = abs(getattr(self.cfg.proxy, "disconnected_score", 1e9)) * 0.1
+
+        if self.proxy.higher_is_better:
+            if disc_mag > 0 and new_score <= -disc_mag:
+                return 0.0
+            s_low = min(pbest_score, gbest_score)
+            s_high = max(pbest_score, gbest_score)
+            eff_gbest = gbest_score
+            if disc_mag > 0 and s_low <= -disc_mag < s_high:
+                s_low = s_high
+                if eff_gbest <= -disc_mag:
+                    eff_gbest = s_high
+            if new_score > s_high:
+                return 0.0
+
+            s_floor_g = eff_gbest - delta * max(abs(eff_gbest), 1.0)
+            d_gb = max(0.0, eff_gbest - new_score) / (abs(eff_gbest) + 1e-8)
+
+            if s_low < new_score <= s_high or new_score == eff_gbest:
+                prob = (r_b ** kappa) * math.exp(-d_gb / temp)
+            elif s_floor_g < new_score <= s_low:
+                u_tail = (new_score - s_floor_g) / (s_low - s_floor_g)
+                d_low = (s_low - new_score) / (abs(s_low) + 1e-8)
+                prob = (
+                    (r_b ** kappa)
+                    * (u_tail ** alpha)
+                    * math.exp(-(d_low + d_gb) / temp)
+                )
+            else:
+                return 0.0
+        else:
+            if disc_mag > 0 and new_score >= disc_mag:
+                return 0.0
+            best_ref = min(pbest_score, gbest_score)
+            worst_ref = max(pbest_score, gbest_score)
+            eff_gbest = gbest_score
+            if disc_mag > 0 and worst_ref >= disc_mag > best_ref:
+                worst_ref = best_ref
+                if eff_gbest >= disc_mag:
+                    eff_gbest = best_ref
+            if new_score < best_ref:
+                return 0.0
+
+            s_ceil_g = eff_gbest + delta * max(abs(eff_gbest), 1.0)
+            d_gb = max(0.0, new_score - eff_gbest) / (abs(eff_gbest) + 1e-8)
+
+            if best_ref <= new_score < worst_ref or new_score == eff_gbest:
+                prob = (r_b ** kappa) * math.exp(-d_gb / temp)
+            elif worst_ref <= new_score < s_ceil_g:
+                u_tail = (s_ceil_g - new_score) / (s_ceil_g - worst_ref)
+                d_low = (new_score - worst_ref) / (abs(worst_ref) + 1e-8)
+                prob = (
+                    (r_b ** kappa)
+                    * (u_tail ** alpha)
+                    * math.exp(-(d_low + d_gb) / temp)
+                )
+            else:
+                return 0.0
+
         return min(1.0, max(0.0, prob))
 
     def _decide_true_query(
         self,
-        curr_score: float,
         new_score: float,
         pbest_score: float,
+        gbest_score: float,
     ) -> tuple[bool, bool]:
-        """Decide whether to perform a true validation query under the symmetric `[min, max]` gate.
+        """Decide whether to perform a true validation query under the `(pbest, gbest)` dual-truth gate.
 
         Returns:
             `(should_query, is_probabilistic_query)`
@@ -455,22 +492,18 @@ class LLMPSONASOptimizer:
         if self._budget_reached():
             return False, False
 
-        if self.proxy.is_better(pbest_score, curr_score):
-            best_ref = pbest_score
-            worst_ref = curr_score
-        else:
-            best_ref = curr_score
-            worst_ref = pbest_score
-
+        best_ref = (
+            pbest_score
+            if self.proxy.is_better(pbest_score, gbest_score)
+            else gbest_score
+        )
         if self.proxy.is_better(new_score, best_ref):
             return True, False
-        if not self.proxy.is_better(new_score, worst_ref):
-            return False, False
 
         prob = self._compute_query_probability(
-            curr_score=curr_score,
             new_score=new_score,
             pbest_score=pbest_score,
+            gbest_score=gbest_score,
         )
         if prob <= 0.0:
             return False, False
@@ -1242,10 +1275,11 @@ class LLMPSONASOptimizer:
 
                     new_true_val_acc: Optional[float] = None
 
+                    assert self.gbest is not None
                     should_query, is_prob_query = self._decide_true_query(
-                        curr_score=prev_snap.proxy_score,
                         new_score=new_proxy_score,
                         pbest_score=particle.pbest.proxy_score,
+                        gbest_score=self.gbest.proxy_score,
                     )
                     if should_query:
                         new_true_val_acc = self.benchmark.query_validation(final_arch)
