@@ -1008,23 +1008,21 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(opt.benchmark.num_unique_queries, 55)
 
             # At r_B = 0.50: r_B^0.35 = 0.5^0.35, T = 0.08 + 0.27 * 0.5 = 0.215, delta = 0.15
-            # Case A (lagging particle mediocre jump: pbest=60, new=90, gbest=180 -> d_gb = 90/180 = 0.5)
-            p_lag = opt._compute_query_probability(new_score=90.0, pbest_score=60.0, gbest_score=180.0)
-            expected_lag = (0.5 ** 0.35) * math.exp(-0.5 / 0.215)
-            self.assertAlmostEqual(p_lag, expected_lag, places=6)
-            self.assertLess(p_lag, 0.10)
+            # Case A (cognitive breakthrough new > pbest -> deterministic query, even if curr was 186!)
+            self.assertEqual(opt._decide_true_query(90.0, 60.0, 180.0), (True, False))
+            self.assertEqual(opt._decide_true_query(157.0, 146.0, 180.0), (True, False))
             # Lagging particle failing to improve over pbest <= s_floor_g (153.0) gets exact 0.0
             self.assertEqual(opt._compute_query_probability(60.0, 60.0, 180.0), 0.0)
             self.assertEqual(opt._decide_true_query(60.0, 60.0, 180.0), (False, False))
 
-            # Case B (proxy-inverted regime gbest < pbest: gbest=156, new=157, pbest=172 -> d_gb = 0!)
+            # Case B (social proxy-inversion band gbest <= new <= pbest: gbest=156, new=157, pbest=172)
             # Previously blocked when current was 171.3; now independent of current and high-priority!
             p_inv = opt._compute_query_probability(new_score=157.0, pbest_score=172.0, gbest_score=156.0)
             expected_inv = 0.5 ** 0.35
             self.assertAlmostEqual(p_inv, expected_inv, places=6)
             self.assertGreater(p_inv, 0.75)
 
-            # Case C (near-lower-bound tolerance tail: pbest=175, gbest=188 -> s_low=175, s_floor_g=159.8)
+            # Case C (global tolerance tail s_floor_g < new <= s_low: pbest=175, gbest=188 -> s_low=175, s_floor_g=159.8)
             # Candidate new=174.04 (< min(pbest, gbest)) is rescued smoothly without needing low current!
             s_floor_g = 188.0 * (1.0 - 0.15)
             u_tail = (174.04 - s_floor_g) / (175.0 - s_floor_g)
@@ -1035,10 +1033,10 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertAlmostEqual(p_tail, expected_tail, places=6)
             self.assertGreater(p_tail, 0.50)
 
-            # Exact continuity at s_new == s_low (175.0) and hard cutoff at s_new <= s_floor_g (159.8)
-            p_at_low = opt._compute_query_probability(175.0, 175.0, 188.0)
-            p_just_above_low = opt._compute_query_probability(175.0 + 1e-7, 175.0, 188.0)
-            self.assertAlmostEqual(p_at_low, p_just_above_low, places=5)
+            # Exact continuity at s_new == gbest when gbest <= pbest (156.0) and hard cutoff at s_floor_g
+            p_at_gb = opt._compute_query_probability(156.0, 172.0, 156.0)
+            p_just_below_gb = opt._compute_query_probability(156.0 - 1e-7, 172.0, 156.0)
+            self.assertAlmostEqual(p_at_gb, p_just_below_gb, places=5)
             self.assertEqual(opt._compute_query_probability(s_floor_g, 175.0, 188.0), 0.0)
             self.assertEqual(opt._decide_true_query(120.0, 175.0, 188.0), (False, False))
             self.assertEqual(opt._decide_true_query(190.0, 175.0, 188.0), (True, False))
@@ -1046,8 +1044,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             # Case D (disconnected sentinel protection & mirror symmetry for lower-is-better proxies)
             self.assertEqual(opt._compute_query_probability(-1e9, 175.0, 188.0), 0.0)
             self.assertEqual(opt._compute_query_probability(-1e9, -1e9, -1e9), 0.0)
-            p_from_disc_pb = opt._compute_query_probability(180.0, -1e9, 188.0)
-            self.assertGreater(p_from_disc_pb, 0.40)
+            self.assertEqual(opt._decide_true_query(10.0, -1e9, 188.0), (True, False))
 
             class LossViewProxy(BaseProxyEvaluator):
                 @property
@@ -1068,6 +1065,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 llm_client=MockLLMClient(seed=42),
                 save_llm_traces=False,
             )
+            opt_loss.particles = opt.particles
             self.assertAlmostEqual(
                 opt_loss._compute_query_probability(-174.04, -175.0, -188.0),
                 p_tail,

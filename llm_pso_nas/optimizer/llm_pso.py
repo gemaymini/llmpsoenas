@@ -326,11 +326,12 @@ class LLMPSONASOptimizer:
             encodings are accepted without mutation and reuse cached proxy scores.
          c) Dual-truth-anchored query gate using validated `pbest` and `gbest` proxy scores
             (without relying on unverified `current` proxy scores):
-            - Better than `max(pbest, gbest)` -> accept and deterministically query true validation performance;
-            - Inside `[min(pbest, gbest), max(pbest, gbest)]` or within the `delta`-tolerance band
-              above `(1 - delta) * gbest` -> accept, and query true validation performance with
-              budget-annealed probability `p` (updating pbest & gbest when queried);
-            - Below the tolerance floor -> accept only (no true query).
+            - Better than `pbest` -> accept and deterministically query true validation performance;
+            - Not better than `pbest`, but at least as good as `gbest` (`gbest <= new <= pbest`) or
+              within the global `delta`-tolerance tail (`(1 - delta) * gbest < new <= min(pbest, gbest)`)
+              -> accept, and query true validation performance with budget-annealed probability `p`
+              (updating pbest & gbest when queried);
+            - Otherwise (below both `pbest` and the global tolerance floor) -> accept only (no true query).
       4. Support early stopping with k-round warmup (first k rounds excluded from patience).
       5. After search terminates, select the architecture with highest true validation accuracy
          and query its true test set accuracy as the final reported result.
@@ -400,7 +401,7 @@ class LLMPSONASOptimizer:
         gbest_score: float,
     ) -> float:
         """Compute budget-annealed query probability `p` under the `(pbest, gbest)` dual-truth gate
-        for proposals not exceeding the deterministic upper anchor."""
+        for proposals that do not strictly surpass `pbest_score`."""
         max_q = self.cfg.pso.max_true_queries
         if max_q is None:
             r_b = 1.0
@@ -420,61 +421,47 @@ class LLMPSONASOptimizer:
         disc_mag = abs(getattr(self.cfg.proxy, "disconnected_score", 1e9)) * 0.1
 
         if self.proxy.higher_is_better:
-            if disc_mag > 0 and new_score <= -disc_mag:
+            if new_score > pbest_score:
                 return 0.0
-            s_low = min(pbest_score, gbest_score)
-            s_high = max(pbest_score, gbest_score)
-            eff_gbest = gbest_score
-            if disc_mag > 0 and s_low <= -disc_mag < s_high:
-                s_low = s_high
-                if eff_gbest <= -disc_mag:
-                    eff_gbest = s_high
-            if new_score > s_high:
+            if disc_mag > 0 and (new_score <= -disc_mag or gbest_score <= -disc_mag):
                 return 0.0
 
-            s_floor_g = eff_gbest - delta * max(abs(eff_gbest), 1.0)
-            d_gb = max(0.0, eff_gbest - new_score) / (abs(eff_gbest) + 1e-8)
-
-            if s_low < new_score <= s_high or new_score == eff_gbest:
-                prob = (r_b ** kappa) * math.exp(-d_gb / temp)
-            elif s_floor_g < new_score <= s_low:
+            if new_score >= gbest_score:
+                prob = r_b ** kappa
+            else:
+                s_low = min(pbest_score, gbest_score)
+                s_floor_g = gbest_score - delta * max(abs(gbest_score), 1.0)
+                if not (s_floor_g < new_score <= s_low):
+                    return 0.0
                 u_tail = (new_score - s_floor_g) / (s_low - s_floor_g)
                 d_low = (s_low - new_score) / (abs(s_low) + 1e-8)
+                d_gb = (gbest_score - new_score) / (abs(gbest_score) + 1e-8)
                 prob = (
                     (r_b ** kappa)
                     * (u_tail ** alpha)
                     * math.exp(-(d_low + d_gb) / temp)
                 )
-            else:
-                return 0.0
         else:
-            if disc_mag > 0 and new_score >= disc_mag:
+            if new_score < pbest_score:
                 return 0.0
-            best_ref = min(pbest_score, gbest_score)
-            worst_ref = max(pbest_score, gbest_score)
-            eff_gbest = gbest_score
-            if disc_mag > 0 and worst_ref >= disc_mag > best_ref:
-                worst_ref = best_ref
-                if eff_gbest >= disc_mag:
-                    eff_gbest = best_ref
-            if new_score < best_ref:
+            if disc_mag > 0 and (new_score >= disc_mag or gbest_score >= disc_mag):
                 return 0.0
 
-            s_ceil_g = eff_gbest + delta * max(abs(eff_gbest), 1.0)
-            d_gb = max(0.0, new_score - eff_gbest) / (abs(eff_gbest) + 1e-8)
-
-            if best_ref <= new_score < worst_ref or new_score == eff_gbest:
-                prob = (r_b ** kappa) * math.exp(-d_gb / temp)
-            elif worst_ref <= new_score < s_ceil_g:
+            if new_score <= gbest_score:
+                prob = r_b ** kappa
+            else:
+                worst_ref = max(pbest_score, gbest_score)
+                s_ceil_g = gbest_score + delta * max(abs(gbest_score), 1.0)
+                if not (worst_ref <= new_score < s_ceil_g):
+                    return 0.0
                 u_tail = (s_ceil_g - new_score) / (s_ceil_g - worst_ref)
                 d_low = (new_score - worst_ref) / (abs(worst_ref) + 1e-8)
+                d_gb = (new_score - gbest_score) / (abs(gbest_score) + 1e-8)
                 prob = (
                     (r_b ** kappa)
                     * (u_tail ** alpha)
                     * math.exp(-(d_low + d_gb) / temp)
                 )
-            else:
-                return 0.0
 
         return min(1.0, max(0.0, prob))
 
@@ -492,12 +479,7 @@ class LLMPSONASOptimizer:
         if self._budget_reached():
             return False, False
 
-        best_ref = (
-            pbest_score
-            if self.proxy.is_better(pbest_score, gbest_score)
-            else gbest_score
-        )
-        if self.proxy.is_better(new_score, best_ref):
+        if self.proxy.is_better(new_score, pbest_score):
             return True, False
 
         prob = self._compute_query_probability(

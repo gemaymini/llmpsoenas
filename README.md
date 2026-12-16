@@ -95,34 +95,30 @@ LLM-PSO-NAS 是一种融合**大语言模型（LLM）拓扑推理**、**粒子�
 
 经去重与代理评估得到的候选编码**始终被接受为粒子的新当前位置 `current`**，并记录进该粒子的新 `inertia`。由于 `current` 往往缺乏真实验证集精度背书，算法不以 `current` 作为查询门控边界，而是完全由均已经过真实验证集检验的**个体历史最优代理分 $s_{\text{pbest}}$**、**全局历史最优代理分 $s_{\text{gbest}}$**、**新编码代理分 $s_{\text{new}}$** 及**剩余真实查询预算 $B_{\text{rem}} = B_{\max} - |\text{queried\_val\_archive}|$** 共同决定是否执行真实验证集查询。
 
-### 6.1 双真值锚点分域查询判据
+### 6.1 双真值锚点三段式查询判据
 
-记双真值标杆代理分上下界与全局最优相对容忍下界为（以代理指标越大越好为例；越小越好型指标按优劣方向严格镜像映射）：
-$$s_{\text{low}}^* = \min(s_{\text{pbest}},\; s_{\text{gbest}}), \qquad s_{\text{high}}^* = \max(s_{\text{pbest}},\; s_{\text{gbest}}), \qquad s_{\text{floor}}^g = s_{\text{gbest}} - \delta \cdot \max(|s_{\text{gbest}}|,\; 1)$$
+记双真值标杆代理分下界与全局最优相对容忍下界为（以代理指标越大越好为例；越小越好型指标按优劣方向严格镜像映射）：
+$$s_{\text{low}}^* = \min(s_{\text{pbest}},\; s_{\text{gbest}}), \qquad s_{\text{floor}}^g = s_{\text{gbest}} - \delta \cdot \max(|s_{\text{gbest}}|,\; 1)$$
 
-在剩余真实查询预算 $B_{\text{rem}} > 0$（且 $s_{\text{new}}$ 非断连负无穷哨兵值）时，按 $s_{\text{new}}$ 所在区间执行分域决策：
-1. **超越双真值上界（$s_{\text{new}} > s_{\text{high}}^*$）**：接受该编码并**确定性执行真实验证集查询**；
-2. **双真值精英带（$s_{\text{low}}^* < s_{\text{new}} \le s_{\text{high}}^*$ 或 $s_{\text{new}} = s_{\text{gbest}}$）** 与 **全局容忍近邻带（$s_{\text{floor}}^g < s_{\text{new}} \le s_{\text{low}}^*$）**：计算预算退火概率 $p$，**以概率 $p$ 接受并执行真实验证集查询，以概率 $1 - p$ 仅接受该编码**；
-3. **低于有效容忍下界（其余情形，即 $s_{\text{new}} \le s_{\text{low}}^*$ 且 $s_{\text{new}} \le s_{\text{floor}}^g$）**：**仅接受该编码**作为粒子新 `current`（不执行真实查询）。
+在剩余真实查询预算 $B_{\text{rem}} > 0$（且 $s_{\text{new}}$ 非断连负无穷哨兵值）时，按 $s_{\text{new}}$ 与 $(s_{\text{pbest}}, s_{\text{gbest}})$ 的关系执行三分支决策：
+1. **个体认知突破（$s_{\text{new}} > s_{\text{pbest}}$）**：优于个体已验证最优代理分，接受该编码并**确定性执行真实验证集查询**（不受未验证或失败的高代理 `current` 干扰）；
+2. **社会纠偏精英带（$s_{\text{gbest}} \le s_{\text{new}} \le s_{\text{pbest}}$）** 或 **全局容忍近邻带（$s_{\text{floor}}^g < s_{\text{new}} \le s_{\text{low}}^*$，当 $s_{\text{new}} < s_{\text{gbest}}$ 时）**：计算预算退火概率 $p$，**以概率 $p$ 接受并执行真实验证集查询，以概率 $1 - p$ 仅接受该编码**；
+3. **低于双真值有效下界（其余情形，即 $s_{\text{new}} \le s_{\text{pbest}}$ 且 $s_{\text{new}} \le s_{\text{floor}}^g$）**：**仅接受该编码**作为粒子新 `current`（不执行真实查询）。
 
 ### 6.2 预算退火查询概率 $p$ 计算公式
 
-当候选落入上述概率查询区且 $B_{\text{rem}} > 0$ 时（若双锚点之一为断连哨兵值，自动收缩至有效连通锚点）：
+当 $s_{\text{new}} \le s_{\text{pbest}}$ 落入上述概率查询区且 $B_{\text{rem}} > 0$ 时：
 
 1. **归一化剩余搜索预算比例 $r_B \in (0, 1]$**（扣除初始化消耗的 $N$ 次查询后的搜索预算基数 $\max(1, B_{\max} - N)$；无限预算配置下取 $r_B = 1$）与**退火温度 $T(r_B)$**：
    $$r_B = \operatorname{clip}\!\left(\frac{B_{\text{rem}}}{\max(1,\; B_{\max} - N)},\; 0,\; 1\right), \qquad T(r_B) = \tau_{\min} + (\tau_{\max} - \tau_{\min}) \cdot r_B$$
 
-2. **距全局最优 `gbest` 的单侧相对代理差距 $d_g \ge 0$**：
-   $$d_g = \frac{\max(0,\; s_{\text{gbest}} - s_{\text{new}})}{|s_{\text{gbest}}| + 10^{-8}}$$
-
-3. **连续分域退火概率 $p \in [0, 1]$**：
-   - **当 $s_{\text{low}}^* < s_{\text{new}} \le s_{\text{high}}^*$（或 $s_{\text{new}} = s_{\text{gbest}}$）时**：
-     $$p = r_B^{\kappa} \cdot \exp\!\left(-\frac{d_g}{T(r_B)}\right)$$
-     （特例：当全局真优解代理分低于个体虚高 `pbest` 即 $s_{\text{gbest}} \le s_{\text{new}} \le s_{\text{pbest}}$ 时，$d_g = 0$，直接获得高优先级概率 $p = r_B^{\kappa}$；当个体追赶全局即 $s_{\text{pbest}} < s_{\text{new}} \le s_{\text{gbest}}$ 时，随逼近 $s_{\text{gbest}}$ 平滑指数递增。）
-   - **当 $s_{\text{floor}}^g < s_{\text{new}} \le s_{\text{low}}^*$（下界近邻容忍带，要求 $s_{\text{low}}^* > s_{\text{floor}}^g$）时**：
-     记尾区相对位置 $u_{\text{tail}} = \dfrac{s_{\text{new}} - s_{\text{floor}}^g}{s_{\text{low}}^* - s_{\text{floor}}^g} \in (0, 1]$，距双锚点下界相对差距 $d_{\text{low}} = \dfrac{s_{\text{low}}^* - s_{\text{new}}}{|s_{\text{low}}^*| + 10^{-8}}$，则
+2. **连续分域退火概率 $p \in [0, 1]$**：
+   - **当 $s_{\text{gbest}} \le s_{\text{new}} \le s_{\text{pbest}}$（社会纠偏精英带：全局真优解代理分低于个体虚高 `pbest`，而候选已达到或超越 `gbest` 代理水平）时**：
+     $$p = r_B^{\kappa}$$
+   - **当 $s_{\text{floor}}^g < s_{\text{new}} \le s_{\text{low}}^*$ 且 $s_{\text{new}} < s_{\text{gbest}}$（全局容忍近邻带，要求 $s_{\text{low}}^* > s_{\text{floor}}^g$）时**：
+     记尾区相对位置 $u_{\text{tail}} = \dfrac{s_{\text{new}} - s_{\text{floor}}^g}{s_{\text{low}}^* - s_{\text{floor}}^g} \in (0, 1]$，距双锚点下界与 `gbest` 的相对差距分别为 $d_{\text{low}} = \dfrac{s_{\text{low}}^* - s_{\text{new}}}{|s_{\text{low}}^*| + 10^{-8}}$、$d_g = \dfrac{s_{\text{gbest}} - s_{\text{new}}}{|s_{\text{gbest}}| + 10^{-8}}$，则
      $$p = r_B^{\kappa} \cdot u_{\text{tail}}^{\alpha} \cdot \exp\!\left(-\frac{d_{\text{low}} + d_g}{T(r_B)}\right)$$
-     （在连接点 $s_{\text{new}} = s_{\text{low}}^*$ 处满足 $u_{\text{tail}} = 1, d_{\text{low}} = 0$，与上式严格连续衔接；在容忍边界 $s_{\text{new}} \to s_{\text{floor}}^{g+}$ 处平滑衰减至 $0$。）
+     （当 $s_{\text{low}}^* = s_{\text{gbest}}$ 时，在连接点 $s_{\text{new}} \to s_{\text{gbest}}^{-}$ 处满足 $u_{\text{tail}} \to 1, d_{\text{low}} \to 0, d_g \to 0$，极限恰为 $r_B^{\kappa}$，与社会纠偏精英带严格连续衔接；在容忍边界 $s_{\text{new}} \to s_{\text{floor}}^{g+}$ 处平滑衰减至 $0$。）
    - 默认超参数为：$\delta = 0.15$，$\alpha = 0.5$，$\kappa = 0.35$，$\tau_{\min} = 0.08$，$\tau_{\max} = 0.35$。
 
 ### 6.3 最优快照更新与跨粒子状态同步
