@@ -1,0 +1,240 @@
+{
+  "gin": {
+    "random": {
+      "distinct_winners": 10,
+      "validation": {
+        "mean": 94.26197891235351,
+        "sample_sd": 0.10210304538321963
+      },
+      "explored": {
+        "mean": 100,
+        "sample_sd": 0.0
+      },
+      "capped_queries": {
+        "mean": 100,
+        "sample_sd": 0.0
+      },
+      "capped_validation": {
+        "mean": 94.26197891235351,
+        "sample_sd": 0.10210304538321963
+      }
+    },
+    "pso": {
+      "distinct_winners": 10,
+      "validation": {
+        "mean": 94.62322387695312,
+        "sample_sd": 0.06151284849113039
+      },
+      "explored": {
+        "mean": 151.4,
+        "sample_sd": 8.500980335624043
+      },
+      "capped_queries": {
+        "mean": 72,
+        "sample_sd": 3.126943839882286
+      },
+      "capped_validation": {
+        "mean": 94.51300735473633,
+        "sample_sd": 0.12478617380770995
+      },
+      "mean_repair_distance": {
+        "mean": 0.0006451612903225806,
+        "sample_sd": 0.002040179135592503
+      }
+    },
+    "llm_pso": {
+      "distinct_winners": 8,
+      "validation": {
+        "mean": 94.96466445922852,
+        "sample_sd": 0.01579231193730591
+      },
+      "explored": {
+        "mean": 109.4,
+        "sample_sd": 3.8355066303046734
+      },
+      "capped_queries": {
+        "mean": 93.4,
+        "sample_sd": 2.9888682361946524
+      },
+      "capped_validation": {
+        "mean": 94.95252380371093,
+        "sample_sd": 0.020141110526627384
+      },
+      "mean_repair_distance": {
+        "mean": 0.03123955917799006,
+        "sample_sd": 0.03100370557442805
+      }
+    },
+    "llm_pso_vs_pso": {
+      "validation": {
+        "mean_pp": 0.34144058227539065,
+        "wins": 10,
+        "ties": 0,
+        "losses": 0
+      },
+      "capped_validation": {
+        "mean_pp": 0.4395164489746094,
+        "wins": 10,
+        "ties": 0,
+        "losses": 0
+      }
+    },
+    "llm_pso_vs_random": {
+      "validation": {
+        "mean_pp": 0.702685546875,
+        "wins": 10,
+        "ties": 0,
+        "losses": 0
+      },
+      "capped_validation": {
+        "mean_pp": 0.6905448913574219,
+        "wins": 10,
+        "ties": 0,
+        "losses": 0
+      }
+    }
+  },
+  "records": {
+    "random": {
+      "distinct_winners": 10,
+      "validation": {
+        "mean": 94.72825,
+        "sample_sd": 0.13838377594373147
+      },
+      "test": {
+        "mean": 94.281,
+        "sample_sd": 0.1424741691988014
+      },
+      "explored": {
+        "mean": 100,
+        "sample_sd": 0.0
+      },
+      "capped_queries": {
+        "mean": 100,
+        "sample_sd": 0.0
+      },
+      "capped_validation": {
+        "mean": 94.72825,
+        "sample_sd": 0.13838377594373147
+      },
+      "capped_test": {
+        "mean": 94.281,
+        "sample_sd": 0.1424741691988014
+      }
+    },
+    "pso": {
+      "distinct_winners": 10,
+      "validation": {
+        "mean": 94.8965,
+        "sample_sd": 0.11599928160697122
+      },
+      "test": {
+        "mean": 94.34349999999999,
+        "sample_sd": 0.15951401888932043
+      },
+      "explored": {
+        "mean": 143.5,
+        "sample_sd": 11.007573150638912
+      },
+      "capped_queries": {
+        "mean": 71.7,
+        "sample_sd": 7.94494947889678
+      },
+      "capped_validation": {
+        "mean": 94.8685,
+        "sample_sd": 0.13182585313797698
+      },
+      "capped_test": {
+        "mean": 94.4045,
+        "sample_sd": 0.13334270800377018
+      },
+      "mean_repair_distance": {
+        "mean": 4.233003765908029,
+        "sample_sd": 2.237826463280922
+      }
+    },
+    "llm_pso": {
+      "distinct_winners": 2,
+      "validation": {
+        "mean": 94.983,
+        "sample_sd": 0.05692099788303299
+      },
+      "test": {
+        "mean": 94.425,
+        "sample_sd": 0.05270462766947898
+      },
+      "explored": {
+        "mean": 128.4,
+        "sample_sd": 10.68955876856789
+      },
+      "capped_queries": {
+        "mean": 82.6,
+        "sample_sd": 5.440588203494177
+      },
+      "capped_validation": {
+        "mean": 94.9795,
+        "sample_sd": 0.05946287357110804
+      },
+      "capped_test": {
+        "mean": 94.40799999999999,
+        "sample_sd": 0.04571651780265192
+      },
+      "mean_repair_distance": {
+        "mean": 2.4605417204543842,
+        "sample_sd": 0.9733419681550892
+      }
+    },
+    "llm_pso_vs_pso": {
+      "validation": {
+        "mean_pp": 0.08650000000000517,
+        "wins": 7,
+        "ties": 1,
+        "losses": 2
+      },
+      "test": {
+        "mean_pp": 0.08149999999999694,
+        "wins": 6,
+        "ties": 1,
+        "losses": 3
+      },
+      "capped_validation": {
+        "mean_pp": 0.11100000000000279,
+        "wins": 8,
+        "ties": 2,
+        "losses": 0
+      },
+      "capped_test": {
+        "mean_pp": 0.0034999999999953957,
+        "wins": 4,
+        "ties": 2,
+        "losses": 4
+      }
+    },
+    "llm_pso_vs_random": {
+      "validation": {
+        "mean_pp": 0.2547500000000028,
+        "wins": 10,
+        "ties": 0,
+        "losses": 0
+      },
+      "test": {
+        "mean_pp": 0.14399999999999408,
+        "wins": 9,
+        "ties": 0,
+        "losses": 1
+      },
+      "capped_validation": {
+        "mean_pp": 0.2512500000000017,
+        "wins": 10,
+        "ties": 0,
+        "losses": 0
+      },
+      "capped_test": {
+        "mean_pp": 0.12699999999999392,
+        "wins": 8,
+        "ties": 0,
+        "losses": 2
+      }
+    }
+  }
+}

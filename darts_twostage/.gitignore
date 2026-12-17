@@ -1,0 +1,6 @@
+/data/
+/runs/
+*.pt
+*.tar.gz
+.env
+__pycache__/
