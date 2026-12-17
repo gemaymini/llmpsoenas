@@ -26,6 +26,7 @@ from ..proxies.base import BaseProxyEvaluator
 from ..search_space.nasbench201 import (
     EDGES,
     NAS_BENCH_201_OPS,
+    TOTAL_ARCHITECTURES,
     arch_str_to_ops,
     has_active_path,
     mutate_until_unique,
@@ -321,9 +322,12 @@ class LLMPSONASOptimizer:
          prompt framework:
          a) Obtain proposed new encodings and untruncated modification logs.
          b) Deduplicate: if a proposed encoding has already had its true validation performance
-            queried (or collides with the particle's current position), apply per-edge small-probability
-            random neighborhood mutation until reaching an unqueried connected encoding. Proxy-only
-            encodings are accepted without mutation and reuse cached proxy scores.
+            queried, collides with the particle's current position, or repeats a `proxy_only_archive`
+            encoding whose proxy score cannot trigger this particle's query gate (e.g., at or below
+            the global tolerance floor and not exceeding `pbest`), apply per-edge small-probability
+            random neighborhood mutation until reaching a valid non-tabu connected encoding.
+            High-potential `proxy_only_archive` encodings that can still trigger the query gate are
+            accepted without mutation and reuse cached proxy scores.
          c) Dual-truth-anchored query gate using validated `pbest` and `gbest` proxy scores
             (without relying on unverified `current` proxy scores):
             - Better than `pbest` -> accept and deterministically query true validation performance;
@@ -370,19 +374,99 @@ class LLMPSONASOptimizer:
             if arch not in self.benchmark.queried_val_archive
         }
 
-    def _resolve_proposal(self, arch: str, current_arch: str) -> tuple[str, float]:
-        """Mutate only when `arch` was already true-queried (or equals `current_arch`);
-        reuse cached proxy-only scores without mutation."""
+    def _passes_proxy_gate_threshold(
+        self,
+        cand_score: float,
+        pbest_score: float,
+        gbest_score: float,
+    ) -> bool:
+        """Return True if `cand_score` satisfies the deterministic or probabilistic score threshold
+        of the `(pbest, gbest)` dual-truth query gate."""
+        if self.proxy.is_better(cand_score, pbest_score):
+            return True
+
+        delta = self.cfg.pso.query_prob_delta
+        disc_mag = abs(getattr(self.cfg.proxy, "disconnected_score", 1e9)) * 0.1
+
+        if self.proxy.higher_is_better:
+            if disc_mag > 0 and (cand_score <= -disc_mag or gbest_score <= -disc_mag):
+                return False
+            if cand_score >= gbest_score:
+                return True
+            s_low = min(pbest_score, gbest_score)
+            s_floor_g = gbest_score - delta * max(abs(gbest_score), 1.0)
+            return s_floor_g < cand_score <= s_low
+
+        if disc_mag > 0 and (cand_score >= disc_mag or gbest_score >= disc_mag):
+            return False
+        if cand_score <= gbest_score:
+            return True
+        worst_ref = max(pbest_score, gbest_score)
+        s_ceil_g = gbest_score + delta * max(abs(gbest_score), 1.0)
+        return worst_ref <= cand_score < s_ceil_g
+
+    def _resolve_proposal(
+        self,
+        arch: str,
+        current_arch: str,
+        pbest_score: Optional[float] = None,
+        gbest_score: Optional[float] = None,
+    ) -> tuple[str, float]:
+        """Mutate when `arch` was already true-queried, equals `current_arch`, or repeats a
+        `proxy_only_archive` encoding whose cached score cannot trigger this particle's query gate;
+        reuse gate-eligible cached proxy-only scores without mutation."""
         norm_arch = normalize_arch_str(arch)
+        norm_curr = normalize_arch_str(current_arch)
         queried = self.benchmark.queried_val_archive
         scores = self.evaluated_proxy_archive
+
+        if gbest_score is None and self.gbest is not None:
+            gbest_score = self.gbest.proxy_score
+        if pbest_score is None:
+            for p in self.particles:
+                if p.current.arch_str == norm_curr:
+                    pbest_score = p.pbest.proxy_score
+                    break
+
+        was_proxy_only_repeat = (norm_arch in scores) and (norm_arch not in queried)
+        ineffective_proxy_only_repeat = (
+            was_proxy_only_repeat
+            and pbest_score is not None
+            and gbest_score is not None
+            and not self._passes_proxy_gate_threshold(
+                cand_score=scores[norm_arch],
+                pbest_score=pbest_score,
+                gbest_score=gbest_score,
+            )
+        )
+
         if (
             norm_arch in queried
-            or norm_arch == current_arch
+            or norm_arch == norm_curr
+            or ineffective_proxy_only_repeat
             or (self.cfg.pso.avoid_disconnected and not has_active_path(norm_arch))
         ):
+            # Ensure the duplicate proposal itself always has a cached proxy score for 3-encoding inertia feedback
+            if norm_arch not in scores:
+                scores[norm_arch] = self.proxy.evaluate(norm_arch)
+
             forbidden = set(queried)
-            forbidden.add(current_arch)
+            forbidden.add(norm_curr)
+            forbidden.add(norm_arch)
+            if pbest_score is not None and gbest_score is not None:
+                forbidden.update(
+                    arch_k
+                    for arch_k, score_k in scores.items()
+                    if arch_k not in queried
+                    and not self._passes_proxy_gate_threshold(
+                        cand_score=score_k,
+                        pbest_score=pbest_score,
+                        gbest_score=gbest_score,
+                    )
+                )
+            if len(forbidden) >= TOTAL_ARCHITECTURES:
+                forbidden = set(queried) | {norm_curr, norm_arch}
+
             norm_arch, _ = mutate_until_unique(
                 arch_str=norm_arch,
                 forbidden=forbidden,
@@ -393,6 +477,51 @@ class LLMPSONASOptimizer:
         if norm_arch not in scores:
             scores[norm_arch] = self.proxy.evaluate(norm_arch)
         return norm_arch, scores[norm_arch]
+
+    def _collect_gbest_1hop_tabu_for_particle(self, particle: Particle) -> List[ArchSnapshot]:
+        """Collect all 1-hop neighbors around `gbest` that are already tabu for `particle`
+        (either already true-queried or already in `proxy_only_archive` below this particle's gate)."""
+        assert self.gbest is not None
+        gbest_ops = list(arch_str_to_ops(self.gbest.arch_str))
+        queried = self.benchmark.queried_val_archive
+        scores = self.evaluated_proxy_archive
+        pbest_score = particle.pbest.proxy_score
+        gbest_score = self.gbest.proxy_score
+        tabu_snaps: List[ArchSnapshot] = []
+
+        for edge_idx in range(len(EDGES)):
+            orig_op = gbest_ops[edge_idx]
+            for alt_op in NAS_BENCH_201_OPS:
+                if alt_op == orig_op:
+                    continue
+                cand_ops = list(gbest_ops)
+                cand_ops[edge_idx] = alt_op
+                cand_arch = ops_to_arch_str(cand_ops)
+                if cand_arch in queried:
+                    proxy_s = scores.get(cand_arch)
+                    if proxy_s is None:
+                        proxy_s = self.proxy.evaluate(cand_arch)
+                        scores[cand_arch] = proxy_s
+                    tabu_snaps.append(
+                        ArchSnapshot(
+                            arch_str=cand_arch,
+                            proxy_score=proxy_s,
+                            true_val_acc=queried[cand_arch],
+                        )
+                    )
+                elif cand_arch in scores and not self._passes_proxy_gate_threshold(
+                    cand_score=scores[cand_arch],
+                    pbest_score=pbest_score,
+                    gbest_score=gbest_score,
+                ):
+                    tabu_snaps.append(
+                        ArchSnapshot(
+                            arch_str=cand_arch,
+                            proxy_score=scores[cand_arch],
+                            true_val_acc=None,
+                        )
+                    )
+        return tabu_snaps
 
     def _compute_query_probability(
         self,
@@ -565,6 +694,10 @@ class LLMPSONASOptimizer:
     ) -> Dict[int, ParticleProposal]:
         """Build dynamic prompt for `mini_batch`, call LLM, and parse proposals with fallback."""
         assert self.gbest is not None
+        gbest_1hop_tabu_by_particle = {
+            p.particle_id: self._collect_gbest_1hop_tabu_for_particle(p)
+            for p in mini_batch
+        }
         prompt = build_pso_batch_prompt(
             batch_particles=mini_batch,
             gbest=self.gbest,
@@ -575,6 +708,7 @@ class LLMPSONASOptimizer:
             max_iters=self.cfg.pso.max_iters,
             show_nasbench201=self.cfg.pso.show_nasbench201,
             input_resolution=self.cfg.input_resolution,
+            gbest_1hop_tabu_by_particle=gbest_1hop_tabu_by_particle,
         )
 
         last_parse_err: Optional[Exception] = None
@@ -680,6 +814,10 @@ class LLMPSONASOptimizer:
             if inertia is not None:
                 inertia.prev_true_val_acc = queried.get(inertia.prev_arch, inertia.prev_true_val_acc)
                 inertia.new_true_val_acc = queried.get(inertia.new_arch, inertia.new_true_val_acc)
+                if inertia.llm_raw_arch is not None:
+                    inertia.llm_raw_true_val_acc = queried.get(
+                        inertia.llm_raw_arch, inertia.llm_raw_true_val_acc
+                    )
             if current.true_val_acc is not None and self._is_true_better(current, particle.pbest):
                 particle.pbest = dataclasses.replace(current)
                 updates += 1
@@ -803,6 +941,13 @@ class LLMPSONASOptimizer:
                 self.evaluated_proxy_archive.setdefault(
                     p.inertia.new_arch, p.inertia.new_proxy_score
                 )
+                if (
+                    p.inertia.llm_raw_arch is not None
+                    and p.inertia.llm_raw_proxy_score is not None
+                ):
+                    self.evaluated_proxy_archive.setdefault(
+                        p.inertia.llm_raw_arch, p.inertia.llm_raw_proxy_score
+                    )
 
     def _refresh_proxy_scores(self, rstate: _LoadedResumeState) -> None:
         """Re-score old archives once without repeating any validation queries."""
@@ -827,6 +972,8 @@ class LLMPSONASOptimizer:
                 inertia = particle.inertia
                 inertia.prev_proxy_score = score_for(inertia.prev_arch)
                 inertia.new_proxy_score = score_for(inertia.new_arch)
+                if inertia.llm_raw_arch is not None:
+                    inertia.llm_raw_proxy_score = score_for(inertia.llm_raw_arch)
         for entry in self.history:
             entry.gbest_proxy_score = score_for(entry.gbest_arch)
 
@@ -1045,6 +1192,17 @@ class LLMPSONASOptimizer:
             if arch not in self.evaluated_proxy_archive:
                 self.evaluated_proxy_archive[arch] = self.proxy.evaluate(arch)
 
+        for p in self.particles:
+            if p.inertia is not None and p.inertia.llm_raw_arch is not None:
+                raw_arch = p.inertia.llm_raw_arch
+                if p.inertia.llm_raw_proxy_score is None:
+                    if raw_arch not in self.evaluated_proxy_archive:
+                        self.evaluated_proxy_archive[raw_arch] = self.proxy.evaluate(raw_arch)
+                    p.inertia.llm_raw_proxy_score = self.evaluated_proxy_archive[raw_arch]
+                p.inertia.llm_raw_true_val_acc = self.benchmark.queried_val_archive.get(
+                    raw_arch, p.inertia.llm_raw_true_val_acc
+                )
+
         # Ensure archive contains all true-queried particle & gbest snapshots
         if self.gbest.true_val_acc is not None:
             self.benchmark.queried_val_archive.setdefault(
@@ -1248,8 +1406,12 @@ class LLMPSONASOptimizer:
                     llm_arch = proposal.new_arch
                     llm_reason = proposal.reason
 
+                    assert self.gbest is not None
                     final_arch, new_proxy_score = self._resolve_proposal(
-                        llm_arch, prev_snap.arch_str
+                        llm_arch,
+                        prev_snap.arch_str,
+                        pbest_score=particle.pbest.proxy_score,
+                        gbest_score=self.gbest.proxy_score,
                     )
                     was_dedup_mutated = final_arch != llm_arch
                     if was_dedup_mutated:
@@ -1257,7 +1419,6 @@ class LLMPSONASOptimizer:
 
                     new_true_val_acc: Optional[float] = None
 
-                    assert self.gbest is not None
                     should_query, is_prob_query = self._decide_true_query(
                         new_score=new_proxy_score,
                         pbest_score=particle.pbest.proxy_score,
@@ -1302,6 +1463,18 @@ class LLMPSONASOptimizer:
                         was_dedup_mutated=was_dedup_mutated,
                     )
 
+                    llm_raw_arch_val = None if proposal.is_fallback else llm_arch
+                    llm_raw_proxy_val = (
+                        self.evaluated_proxy_archive.get(llm_arch)
+                        if llm_raw_arch_val is not None
+                        else None
+                    )
+                    llm_raw_true_val = (
+                        self.benchmark.queried_val_archive.get(llm_arch)
+                        if llm_raw_arch_val is not None
+                        else None
+                    )
+
                     particle.inertia = InertiaRecord(
                         prev_arch=prev_snap.arch_str,
                         prev_proxy_score=prev_snap.proxy_score,
@@ -1311,7 +1484,9 @@ class LLMPSONASOptimizer:
                         new_true_val_acc=new_true_val_acc,
                         modification_reason=proposal_log,
                         was_dedup_mutated=was_dedup_mutated,
-                        llm_raw_arch=None if proposal.is_fallback else llm_arch,
+                        llm_raw_arch=llm_raw_arch_val,
+                        llm_raw_proxy_score=llm_raw_proxy_val,
+                        llm_raw_true_val_acc=llm_raw_true_val,
                     )
                     particle.current = ArchSnapshot(
                         arch_str=final_arch,

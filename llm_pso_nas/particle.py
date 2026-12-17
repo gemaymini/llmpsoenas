@@ -62,6 +62,8 @@ class InertiaRecord:
     modification_reason: str
     was_dedup_mutated: bool = False
     llm_raw_arch: Optional[str] = None
+    llm_raw_proxy_score: Optional[float] = None
+    llm_raw_true_val_acc: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -88,6 +90,16 @@ class InertiaRecord:
             llm_raw_arch=(
                 normalize_arch_str(str(data["llm_raw_arch"]))
                 if data.get("llm_raw_arch") is not None
+                else None
+            ),
+            llm_raw_proxy_score=(
+                float(data["llm_raw_proxy_score"])
+                if data.get("llm_raw_proxy_score") is not None
+                else None
+            ),
+            llm_raw_true_val_acc=(
+                float(data["llm_raw_true_val_acc"])
+                if data.get("llm_raw_true_val_acc") is not None
                 else None
             ),
         )

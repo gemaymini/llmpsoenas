@@ -528,26 +528,34 @@ class TestLLMPSOIntegration(unittest.TestCase):
             # First round prompts must have empty inertia
             self.assertIn("None (initial generation).", scripted_llm.prompts_seen[0])
 
-            # LLM proposed each original pbest unchanged, then dedup mutated it.
+            # LLM proposed each original pbest unchanged, then dedup mutated it -> concise 3-encoding inertia!
             round2_prompt = scripted_llm.prompts_seen[2]
             self.assertNotIn("Previous LLM Proposal", round2_prompt)
             self.assertNotIn("[LLM Operator Changes]", round2_prompt)
-            self.assertNotIn("No operator changes", round2_prompt)
             self.assertNotIn("Complete and untruncated architectural modification rationale", round2_prompt)
             self.assertNotIn("to improve gradient flow.", round2_prompt)
             self.assertNotIn("[System Deduplication Random Mutation Note]", round2_prompt)
-            self.assertEqual(round2_prompt.count("Proxy Performance (LogParamProxy) Comparison: previous ="), 2)
+            self.assertEqual(round2_prompt.count("LLM-Proposed Duplicate Encoding (Forbidden):"), 2)
+            self.assertEqual(round2_prompt.count("Randomly Mutated Current Encoding:"), 2)
+            self.assertEqual(
+                round2_prompt.count("Proxy Performance (LogParamProxy) Comparison: previous ="),
+                2,
+            )
             for block in round2_prompt.split("### Particle ID: ")[1:]:
                 inertia = block.split("**[Inertia]")[1].split("**[Cognitive]")[0]
-                self.assertIn(" edge(s) differ:", inertia)
-                self.assertIn("current encoding uses", inertia)
+                self.assertIn("Intended Edit (previous -> llm_duplicate):", inertia)
+                self.assertIn("Random Mutation (llm_duplicate -> current):", inertia)
+                self.assertIn("llm_duplicate =", inertia)
 
-            # Verify inertia encoding consistency on all particles
+            # Verify inertia encoding & 3-encoding metrics consistency on all particles
             for particle in result.final_particles:
                 self.assertIsNotNone(particle.inertia)
                 assert particle.inertia is not None
                 self.assertEqual(particle.inertia.new_arch, particle.current.arch_str)
                 self.assertTrue(particle.inertia.was_dedup_mutated)
+                self.assertIsNotNone(particle.inertia.llm_raw_arch)
+                self.assertIsNotNone(particle.inertia.llm_raw_proxy_score)
+                self.assertIsNotNone(particle.inertia.llm_raw_true_val_acc)
                 self.assertIn("Complete and untruncated", particle.inertia.modification_reason)
                 self.assertNotIn("Random Mutation", particle.inertia.modification_reason)
 
@@ -565,13 +573,49 @@ class TestLLMPSOIntegration(unittest.TestCase):
             original, 10.0, 71.0, actual, 20.0, 75.0,
             "[LLM Full Modification Reason] first line\nlast line\n"
             "[System Deduplication Random Mutation Note] system-only details",
-            was_dedup_mutated=True, llm_raw_arch=proposal,
+            was_dedup_mutated=True,
+            llm_raw_arch=proposal,
+            llm_raw_proxy_score=15.0,
+            llm_raw_true_val_acc=73.5,
         )
         current = ArchSnapshot(actual, 20.0, 75.0)
         best = ArchSnapshot(original, 10.0, 80.0)
         prompt = build_pso_batch_prompt([Particle(0, current, best, record)], best)
         inertia, comparisons = prompt.split("**[Inertia]")[1].split("**[Cognitive]")
-        expected = "\n".join([
+        expected_dedup = "\n".join([
+            f"  - Previous Original Encoding: `{original}`",
+            f"  - LLM-Proposed Duplicate Encoding (Forbidden): `{proposal}`",
+            f"  - Randomly Mutated Current Encoding: `{actual}`",
+            "  - Step Transitions:",
+            "    - Intended Edit (previous -> llm_duplicate): Edge (0->1): skip_connect -> nor_conv_1x1",
+            "    - Random Mutation (llm_duplicate -> current): Edge (0->2): skip_connect -> avg_pool_3x3",
+            "  - Proxy Performance (Zen-Score) Comparison: previous = 10.000000, "
+            "llm_duplicate = 15.000000 (llm_duplicate - previous = +5.000000), "
+            "current = 20.000000 (current - llm_duplicate = +5.000000, current - previous = +10.000000)",
+            "  - True Performance (Validation Accuracy) Comparison: "
+            "previous = 71.00%, llm_duplicate = 73.50%, current = 75.00%",
+        ])
+        self.assertIn(expected_dedup, inertia)
+        # Never splice verbose modification_reason or legacy deduplication note prose
+        self.assertNotIn("first line", prompt)
+        self.assertNotIn("System Deduplication Random Mutation Note", prompt)
+        self.assertNotIn("system-only details", prompt)
+
+        cognitive, social = comparisons.split("**[Social]")
+        for block, ref in ((cognitive, "pbest"), (social, "gbest")):
+            self.assertIn(f"current encoding uses `avg_pool_3x3`, {ref} uses `skip_connect`", block)
+            self.assertIn(f"current - {ref} = +10.000000", block)
+
+        # Unqueried proxy-only duplicate reports `Not queried` for llm_duplicate true accuracy
+        record.llm_raw_true_val_acc = None
+        record.modification_reason = "[LLM Full Modification Reason] [System Fallback] random edit"
+        self.assertEqual(
+            _format_inertia_block(record),
+            expected_dedup.replace("llm_duplicate = 73.50%", "llm_duplicate = Not queried"),
+        )
+
+        # Non-mutated (or parse-fallback where llm_raw_arch is None) uses the standard 2-encoding block
+        expected_direct = "\n".join([
             f"  - Previous Original Encoding: `{original}`",
             f"  - Evaluated New Encoding: `{actual}`",
             "  - Encoding Difference Between Current Particle and previous:",
@@ -580,24 +624,14 @@ class TestLLMPSOIntegration(unittest.TestCase):
             "      - Edge (0->2): current encoding uses `avg_pool_3x3`, previous uses `skip_connect`",
             "  - Proxy Performance (Zen-Score) Comparison: previous = 10.000000, "
             "current = 20.000000 (current - previous = +10.000000)",
-            "  - True Performance (Validation Accuracy) Comparison: previous = 71.00%, current = 75.00%",
+            "  - True Performance (Validation Accuracy) Comparison: previous = 71.00%, current = Not queried",
         ])
-        self.assertIn(expected, inertia)
-        self.assertNotIn(proposal, prompt)
-        self.assertNotIn("first line", prompt)
-        self.assertNotIn("Random Mutation", prompt)
-        self.assertNotIn("system-only details", prompt)
-        cognitive, social = comparisons.split("**[Social]")
-        for block, ref in ((cognitive, "pbest"), (social, "gbest")):
-            self.assertIn(f"current encoding uses `avg_pool_3x3`, {ref} uses `skip_connect`", block)
-            self.assertIn(f"current - {ref} = +10.000000", block)
-        record.modification_reason = "[LLM Full Modification Reason] [System Fallback] random edit"
-        self.assertEqual(_format_inertia_block(record), expected)
         record.llm_raw_arch = None
+        record.llm_raw_proxy_score = None
         record.modification_reason = ""
         record.was_dedup_mutated = False
         record.new_true_val_acc = None
-        self.assertEqual(_format_inertia_block(record), expected.replace("75.00%", "Not queried"))
+        self.assertEqual(_format_inertia_block(record), expected_direct)
         record.new_arch = original
         record.new_proxy_score = 10.0
         identical = _format_inertia_block(record)
@@ -776,7 +810,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient(seed=11), save_llm_traces=False)
             opt._initialize_swarm()
 
-            # 1. Unqueried proxy-only encoding != current_arch must NOT be mutated and must reuse score
+            # 1. Gate-eligible unqueried proxy-only encoding != current_arch must NOT be mutated and must reuse score
             opt.evaluated_proxy_archive[unqueried_proxy_only] = 42.5
             eval_before = proxy.num_evaluations
             other_current = opt.particles[0].current.arch_str
@@ -785,6 +819,22 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(resolved_arch, unqueried_proxy_only)
             self.assertEqual(resolved_score, 42.5)
             self.assertEqual(proxy.num_evaluations, eval_before)
+
+            # 1b. Below-gate unqueried proxy-only repeat MUST be mutated (avoiding ineffective repeats)
+            below_gate_proxy_only = (
+                "|avg_pool_3x3~0|+|none~0|skip_connect~1|+"
+                "|skip_connect~0|none~1|avg_pool_3x3~2|"
+            )
+            opt.evaluated_proxy_archive[below_gate_proxy_only] = -50.0
+            mut_from_low_proxy, _ = opt._resolve_proposal(
+                below_gate_proxy_only,
+                other_current,
+                pbest_score=opt.particles[0].pbest.proxy_score,
+                gbest_score=opt.gbest.proxy_score if opt.gbest is not None else 0.0,
+            )
+            self.assertNotEqual(mut_from_low_proxy, below_gate_proxy_only)
+            self.assertNotEqual(mut_from_low_proxy, other_current)
+            self.assertTrue(has_active_path(mut_from_low_proxy))
 
             # 2. Unqueried encoding colliding with particle's own current_arch MUST mutate (prevent freeze)
             mut_from_self, _ = opt._resolve_proposal(unqueried_proxy_only, unqueried_proxy_only)
@@ -953,22 +1003,151 @@ class TestLLMPSOIntegration(unittest.TestCase):
         self.assertIn("analyze the improvement rationale and direction for this particle", section_3)
         self.assertIn("which modifications have been beneficial and which have been harmful", section_3)
         self.assertIn("which network structures are beneficial across the global search space", section_3)
+        self.assertIn("at most `k - 1`", section_3)
         self.assertNotIn("counterproductive", section_3)
         section_4 = prompt.split("## 4. Output Format Constraints")[1].split("## 5.")[0]
-        self.assertLess(section_4.index('"reason"'), section_4.index('"new_encoding"'))
+        self.assertLess(section_4.index('"reason"'), section_4.index('"draft_edges"'))
+        self.assertLess(section_4.index('"draft_edges"'), section_4.index('"novelty_witness"'))
+        self.assertLess(section_4.index('"novelty_witness"'), section_4.index('"new_encoding"'))
         for ref_label in (
             "`Current Encoding`",
             "`Previous Original Encoding`",
+            "`LLM-Proposed Duplicate Encoding`",
             "`pbest Encoding`",
             "`gbest Encoding`",
+            "`k - 1` Quantitative Partial-Adoption Rule",
+            "Explored 1-Hop Neighborhood Tabu Around gbest",
             "mutually distinct `new_encoding`",
         ):
             self.assertIn(ref_label, section_4)
 
         mock_resp = MockLLMClient(seed=42).generate(prompt)
-        self.assertLess(mock_resp.content.index('"reason"'), mock_resp.content.index('"new_encoding"'))
+        self.assertLess(mock_resp.content.index('"reason"'), mock_resp.content.index('"draft_edges"'))
+        self.assertLess(mock_resp.content.index('"draft_edges"'), mock_resp.content.index('"novelty_witness"'))
+        self.assertLess(mock_resp.content.index('"novelty_witness"'), mock_resp.content.index('"new_encoding"'))
         parsed = parse_llm_batch_proposals(mock_resp.content, [Particle(0, snap, snap)])
         self.assertIn(0, parsed)
+        self.assertNotEqual(parsed[0].new_arch, snap.arch_str)
+
+    def test_social_1hop_tabu_and_below_gate_proxy_only_three_encoding_feedback(self) -> None:
+        from llm_pso_nas.particle import ArchSnapshot, Particle
+
+        init_arch = ops_to_arch_str(["nor_conv_3x3"] * 6)
+        hop1_queried = ops_to_arch_str(["nor_conv_1x1"] + ["nor_conv_3x3"] * 5)
+        hop1_low_proxy = ops_to_arch_str(["avg_pool_3x3"] + ["nor_conv_3x3"] * 5)
+        hop1_gate_eligible = ops_to_arch_str(["skip_connect"] + ["nor_conv_3x3"] * 5)
+
+        scores = {
+            init_arch: 180.0,
+            hop1_queried: 170.0,
+            hop1_low_proxy: 110.0,        # <= 180 * 0.85 = 153 -> fails gate -> tabu & mutates on repeat
+            hop1_gate_eligible: 175.0,    # > 153 -> passes gate -> NOT tabu when still proxy-only
+        }
+        accs = {init_arch: 90.0, hop1_queried: 88.5}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = ExperimentConfig(
+                pso=PSOConfig(
+                    num_particles=1,
+                    llm_batch_size=1,
+                    max_iters=3,
+                    enable_early_stopping=False,
+                    max_true_queries=100,
+                    seed=19,
+                    output_dir=tmpdir,
+                )
+            )
+            proxy = FlatProxyEvaluator()
+            bench = MockNASBench201Evaluator()
+            opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient(seed=19))
+            # Iter 1: propose hop1_low_proxy for the FIRST time -> accepted directly into proxy_only_archive
+            # Iter 2: repeat hop1_low_proxy (now in proxy_only_archive & below gate) -> MUST mutate + 3-encoding inertia!
+            # Iter 3: propose init_arch (already true-queried gbest) -> MUST mutate + 3-encoding inertia with true acc!
+            replies = [
+                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r1", "new_encoding": hop1_low_proxy}])),
+                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r2", "new_encoding": hop1_low_proxy}])),
+                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r3", "new_encoding": init_arch}])),
+            ]
+            with (
+                patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=[init_arch]),
+                patch.object(proxy, "_compute_score", side_effect=lambda a: scores.get(a, 130.0)),
+                patch.object(bench, "_query_validation_impl", side_effect=lambda a: accs.get(a, 82.0)),
+                patch.object(opt.llm, "generate", side_effect=replies),
+            ):
+                res = opt.run()
+
+            # Iter 1 was first-time evaluation -> 0 dedup; Iter 2 (below-gate proxy-only repeat) & Iter 3 (queried repeat) -> 1 dedup each
+            self.assertEqual([h.num_dedup_mutations_this_iter for h in res.history], [0, 1, 1])
+
+            # Check Iter 2 prompt: hop1_low_proxy is now a below-gate 1-hop neighbor of gbest -> listed in [Social] 1-hop tabu!
+            iter2_prompt = opt.llm_traces[1]["prompt"]
+            self.assertIn("Explored 1-Hop Neighborhood Tabu Around gbest (1/24", iter2_prompt)
+            self.assertIn("Edge (0->1) [gbest=`nor_conv_3x3`]: tabu `avg_pool_3x3`", iter2_prompt)
+            self.assertIn("Val=Not queried", iter2_prompt)
+            # Iter 1 did NOT mutate, so Iter 2 [Inertia] uses 2-encoding format
+            self.assertNotIn("LLM-Proposed Duplicate Encoding (Forbidden):", iter2_prompt)
+
+            # Check Iter 3 prompt: Iter 2 mutated below-gate proxy-only repeat -> 3-encoding [Inertia] with llm_duplicate = Not queried!
+            iter3_prompt = opt.llm_traces[2]["prompt"]
+            self.assertIn(f"LLM-Proposed Duplicate Encoding (Forbidden): `{hop1_low_proxy}`", iter3_prompt)
+            self.assertIn("llm_duplicate = 110.000000", iter3_prompt)
+            self.assertIn("llm_duplicate = Not queried", iter3_prompt)
+
+            # Check final particle state after Iter 3 (queried duplicate init_arch -> llm_raw_true_val_acc = 90.0)
+            final_inertia = res.final_particles[0].inertia
+            assert final_inertia is not None
+            self.assertTrue(final_inertia.was_dedup_mutated)
+            self.assertEqual(final_inertia.llm_raw_arch, init_arch)
+            self.assertEqual(final_inertia.llm_raw_proxy_score, 180.0)
+            self.assertEqual(final_inertia.llm_raw_true_val_acc, 90.0)
+
+            # Also verify _collect_gbest_1hop_tabu_for_particle includes queried & below-gate 1-hop, but excludes gate-eligible proxy-only 1-hop
+            opt.benchmark.queried_val_archive[hop1_queried] = 88.5
+            opt.evaluated_proxy_archive[hop1_queried] = 170.0
+            opt.evaluated_proxy_archive[hop1_gate_eligible] = 175.0
+            tabu_list = opt._collect_gbest_1hop_tabu_for_particle(opt.particles[0])
+            tabu_archs = {s.arch_str for s in tabu_list}
+            self.assertIn(hop1_queried, tabu_archs)
+            self.assertIn(hop1_low_proxy, tabu_archs)
+            self.assertNotIn(hop1_gate_eligible, tabu_archs)
+
+        # Verify parser prioritizes corrected `new_encoding` over `draft_edges`, and recovers from `draft_edges` if `new_encoding` is broken
+        p_dummy = Particle(0, ArchSnapshot(init_arch, 180.0, 90.0), ArchSnapshot(init_arch, 180.0, 90.0))
+        draft_dict = {
+            "0->1": "nor_conv_3x3", "0->2": "nor_conv_1x1", "1->2": "nor_conv_3x3",
+            "0->3": "skip_connect", "1->3": "nor_conv_3x3", "2->3": "nor_conv_3x3",
+        }
+        corrected_arch = "|nor_conv_3x3~0|+|nor_conv_1x1~0|nor_conv_3x3~1|+|skip_connect~0|nor_conv_3x3~1|nor_conv_1x1~2|"
+        parsed_override = parse_llm_batch_proposals(
+            json.dumps({
+                "particles": [{
+                    "particle_id": 0,
+                    "reason": "self-corrected on 2->3 after witness audit",
+                    "draft_edges": draft_dict,
+                    "novelty_witness": "vs gbest: adjusted (2->3) to nor_conv_1x1",
+                    "new_encoding": corrected_arch,
+                }]
+            }),
+            [p_dummy],
+        )
+        self.assertEqual(parsed_override[0].new_arch, corrected_arch)
+
+        parsed_recovered = parse_llm_batch_proposals(
+            json.dumps({
+                "particles": [{
+                    "particle_id": 0,
+                    "reason": "broken final string recovered from draft_edges",
+                    "draft_edges": draft_dict,
+                    "novelty_witness": "vs gbest: (0->2) nor_conv_1x1!=nor_conv_3x3",
+                    "new_encoding": "|truncated_invalid_string|",
+                }]
+            }),
+            [p_dummy],
+        )
+        self.assertEqual(
+            parsed_recovered[0].new_arch,
+            "|nor_conv_3x3~0|+|nor_conv_1x1~0|nor_conv_3x3~1|+|skip_connect~0|nor_conv_3x3~1|nor_conv_3x3~2|",
+        )
 
     def test_dual_truth_pbest_gbest_gate_annealed_prob_and_early_stop_finale(self) -> None:
         import math

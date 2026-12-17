@@ -24,7 +24,10 @@ from ..search_space.nasbench201 import (
     EDGE_NAMES,
     NAS_BENCH_201_OPS,
     arch_str_to_ops,
+    diff_architectures,
     format_transition_diff,
+    has_active_path,
+    normalize_arch_str,
     ops_to_arch_str,
 )
 
@@ -439,26 +442,72 @@ class OpenAILLMClient(BaseLLMClient):
 class MockLLMClient(BaseLLMClient):
     """Heuristic PSO-emulating mock LLM for offline end-to-end testing without API tokens.
 
-    Extracts each particle's `particle_id`, current encoding, `pbest`, and `gbest` directly
-    from the generated prompt, performs cognitive + social operator recombination plus guided
-    exploration, and emits valid JSON matching the output schema.
+    Extracts each particle's `particle_id`, current encoding, optional previous/duplicate
+    inertia encodings, `pbest`, `gbest`, and `gbest` 1-hop tabu operators directly from
+    the prompt, applies `k - 1` partial operator recombination plus novelty-witness auditing,
+    and emits valid JSON adhering to `particle_id -> reason -> draft_edges -> novelty_witness -> new_encoding`.
     """
 
-    _PARTICLE_HEADER_RE = re.compile(
-        r"### Particle ID:\s*(\d+)\s*.*?Current Encoding\*\*:\s*`([^`]+)`.*?pbest Encoding:\s*`([^`]+)`.*?gbest Encoding:\s*`([^`]+)`",
+    _PARTICLE_BLOCK_RE = re.compile(
+        r"### Particle ID:\s*(\d+)\s*\n(.*?)(?=\n### Particle ID:|\n## 6\. Task|\Z)",
         flags=re.DOTALL,
     )
+    _TABU_EDGE_RE = re.compile(
+        r"-\s*Edge\s*\((\d->\d)\)\s*\[gbest=`[^`]+`\]:\s*tabu\s*(.*?)\s*\|\s*unexplored",
+    )
+    _BACKTICK_OP_RE = re.compile(r"`([a-z0-9_]+)`")
 
     def __init__(self, seed: int = 42) -> None:
         self.rng = random.Random(seed)
 
+    @staticmethod
+    def _extract_arch(pattern: str, text: str) -> Optional[str]:
+        m = re.search(pattern, text)
+        return normalize_arch_str(m.group(1).strip()) if m else None
+
+    @classmethod
+    def _extract_gbest_1hop_tabu_archs(cls, block_text: str, gbest_arch: str) -> set[str]:
+        tabu_archs: set[str] = set()
+        gbest_ops = list(arch_str_to_ops(gbest_arch))
+        edge_to_idx = {name: idx for idx, name in enumerate(EDGE_NAMES)}
+        for m in cls._TABU_EDGE_RE.finditer(block_text):
+            edge_name, tabu_part = m.group(1), m.group(2)
+            edge_idx = edge_to_idx.get(edge_name)
+            if edge_idx is None:
+                continue
+            for op in cls._BACKTICK_OP_RE.findall(tabu_part):
+                if op in NAS_BENCH_201_OPS and op != gbest_ops[edge_idx]:
+                    cand_ops = list(gbest_ops)
+                    cand_ops[edge_idx] = op
+                    tabu_archs.add(ops_to_arch_str(cand_ops))
+        return tabu_archs
+
+    @staticmethod
+    def _witness_clause(label: str, new_arch: str, ref_arch: str) -> str:
+        diffs = diff_architectures(new_arch, ref_arch)
+        if not diffs:
+            return f"vs {label}: identical"
+        d = diffs[0]
+        return f"vs {label}: ({d.edge_name}) {d.op_a}!={d.op_b}"
+
     def generate(self, user_prompt: str, system_prompt: Optional[str] = None) -> LLMResponse:
         proposals = []
-        for match in self._PARTICLE_HEADER_RE.finditer(user_prompt):
+        batch_chosen: List[tuple[int, str]] = []
+
+        for match in self._PARTICLE_BLOCK_RE.finditer(user_prompt):
             pid = int(match.group(1))
-            curr_arch = match.group(2).strip()
-            pbest_arch = match.group(3).strip()
-            gbest_arch = match.group(4).strip()
+            block_txt = match.group(2)
+            curr_arch = self._extract_arch(r"Current Encoding\*\*:\s*`([^`]+)`", block_txt)
+            pbest_arch = self._extract_arch(r"pbest Encoding:\s*`([^`]+)`", block_txt)
+            gbest_arch = self._extract_arch(r"gbest Encoding:\s*`([^`]+)`", block_txt)
+            if curr_arch is None or pbest_arch is None or gbest_arch is None:
+                continue
+
+            prev_arch = self._extract_arch(r"Previous Original Encoding:\s*`([^`]+)`", block_txt)
+            dup_arch = self._extract_arch(
+                r"LLM-Proposed Duplicate Encoding \(Forbidden\):\s*`([^`]+)`", block_txt
+            )
+            tabu_1hop = self._extract_gbest_1hop_tabu_archs(block_txt, gbest_arch)
 
             curr_ops = list(arch_str_to_ops(curr_arch))
             pbest_ops = arch_str_to_ops(pbest_arch)
@@ -467,50 +516,96 @@ class MockLLMClient(BaseLLMClient):
             new_ops = list(curr_ops)
             reasons: list[str] = []
 
-            # Cognitive pull: revert 1 differing edge toward pbest if any
+            # Cognitive pull under k - 1 partial-adoption rule (adopt 1 differing edge only when k >= 2)
             pbest_diff_indices = [i for i in range(6) if new_ops[i] != pbest_ops[i]]
-            if pbest_diff_indices:
+            if len(pbest_diff_indices) >= 2:
                 idx = self.rng.choice(pbest_diff_indices)
                 old_op = new_ops[idx]
                 new_ops[idx] = pbest_ops[idx]
                 reasons.append(
-                    f"Guided by Cognitive pbest comparison, reverted Edge ({EDGE_NAMES[idx]}) from "
+                    f"Guided by Cognitive pbest comparison (k-1 rule), reverted Edge ({EDGE_NAMES[idx]}) from "
                     f"`{old_op}` back to `{pbest_ops[idx]}` to restore an effective feature pathway"
                 )
 
-            # Social pull: learn 1 differing edge from gbest if any
+            # Social pull under k - 1 partial-adoption rule (adopt 1 differing edge only when k >= 2)
             gbest_diff_indices = [i for i in range(6) if new_ops[i] != gbest_ops[i]]
-            if gbest_diff_indices:
+            if len(gbest_diff_indices) >= 2:
                 idx = self.rng.choice(gbest_diff_indices)
                 old_op = new_ops[idx]
                 new_ops[idx] = gbest_ops[idx]
                 reasons.append(
-                    f"Guided by Social gbest comparison, updated Edge ({EDGE_NAMES[idx]}) from "
+                    f"Guided by Social gbest comparison (k-1 rule), updated Edge ({EDGE_NAMES[idx]}) from "
                     f"`{old_op}` to `{gbest_ops[idx]}` to adopt a proven global-best topological motif"
                 )
 
-            # Exploratory mutation if already aligned with pbest & gbest
-            if new_ops == curr_ops:
-                idx = self.rng.randrange(6)
-                preferred = ["nor_conv_3x3", "nor_conv_1x1", "skip_connect"]
-                candidates = [op for op in preferred if op != new_ops[idx]] or [
-                    op for op in NAS_BENCH_201_OPS if op != new_ops[idx]
-                ]
-                chosen = self.rng.choice(candidates)
-                old_op = new_ops[idx]
-                new_ops[idx] = chosen
-                reasons.append(
-                    f"Current encoding already aligns with pbest and gbest; following Inertia exploration, "
-                    f"upgraded Edge ({EDGE_NAMES[idx]}) from `{old_op}` to `{chosen}` to increase expressivity"
-                )
+            forbidden: set[str] = {curr_arch, pbest_arch, gbest_arch} | tabu_1hop
+            if prev_arch is not None:
+                forbidden.add(prev_arch)
+            if dup_arch is not None:
+                forbidden.add(dup_arch)
+            for _, peer_arch in batch_chosen:
+                forbidden.add(peer_arch)
 
-            new_arch = ops_to_arch_str(new_ops)
+            # Exploratory or novelty-witness correction if unchanged or colliding with any forbidden reference
+            cand_arch = ops_to_arch_str(new_ops)
+            if cand_arch in forbidden or not has_active_path(cand_arch):
+                preferred = ["nor_conv_3x3", "nor_conv_1x1", "skip_connect", "avg_pool_3x3"]
+                edge_order = list(range(6))
+                self.rng.shuffle(edge_order)
+                escaped = False
+                for idx in edge_order:
+                    op_choices = [op for op in preferred if op != new_ops[idx]] + [
+                        op for op in NAS_BENCH_201_OPS if op not in preferred and op != new_ops[idx]
+                    ]
+                    for chosen in op_choices:
+                        trial_ops = list(new_ops)
+                        trial_ops[idx] = chosen
+                        trial_arch = ops_to_arch_str(trial_ops)
+                        if trial_arch not in forbidden and has_active_path(trial_arch):
+                            old_op = new_ops[idx]
+                            new_ops = trial_ops
+                            cand_arch = trial_arch
+                            reasons.append(
+                                f"Adjusted Edge ({EDGE_NAMES[idx]}) from `{old_op}` to `{chosen}` "
+                                "during novelty-witness verification to ensure strict novelty and connectivity"
+                            )
+                            escaped = True
+                            break
+                    if escaped:
+                        break
+                if not escaped:
+                    idx = self.rng.randrange(6)
+                    alt_ops = [op for op in NAS_BENCH_201_OPS if op != new_ops[idx]]
+                    old_op = new_ops[idx]
+                    new_ops[idx] = self.rng.choice(alt_ops)
+                    cand_arch = ops_to_arch_str(new_ops)
+                    reasons.append(
+                        f"Exploratory mutation on Edge ({EDGE_NAMES[idx]}) from `{old_op}` to `{new_ops[idx]}`"
+                    )
+
+            new_arch = cand_arch
+            draft_edges = {edge_name: op for edge_name, op in zip(EDGE_NAMES, new_ops)}
+            witness_parts = [self._witness_clause("current", new_arch, curr_arch)]
+            if prev_arch is not None:
+                witness_parts.append(self._witness_clause("previous", new_arch, prev_arch))
+            if dup_arch is not None:
+                witness_parts.append(self._witness_clause("llm_duplicate", new_arch, dup_arch))
+            witness_parts.append(self._witness_clause("pbest", new_arch, pbest_arch))
+            witness_parts.append(
+                self._witness_clause("gbest", new_arch, gbest_arch)
+                + " (not in gbest 1-hop tabu)"
+            )
+            for peer_pid, peer_arch in batch_chosen:
+                witness_parts.append(self._witness_clause(f"peer P{peer_pid}", new_arch, peer_arch))
+
+            batch_chosen.append((pid, new_arch))
             diff_summary = format_transition_diff(curr_arch, new_arch)
             proposals.append(
                 {
                     "particle_id": pid,
                     "reason": f"Operator changes: {diff_summary}. Rationale: " + "; ".join(reasons) + ".",
-                    "changed_edges": [s.strip() for s in diff_summary.split(";")],
+                    "draft_edges": draft_edges,
+                    "novelty_witness": "; ".join(witness_parts),
                     "new_encoding": new_arch,
                 }
             )

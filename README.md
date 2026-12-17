@@ -48,7 +48,7 @@ LLM-PSO-NAS 是一种融合**大语言模型（LLM）拓扑推理**、**粒子�
      - `particle_id`：粒子编号；
      - `current`：当前位置快照 `ArchSnapshot`（包含编码字符串、代理分数、可选真实验证集精度）；
      - `pbest`：个体历史最优快照 `ArchSnapshot`（包含编码字符串、代理分数、已查询的真实验证集精度）；
-     - `inertia`：惯性轨迹记录 `InertiaRecord`（包含上一轮原位置与上一轮实际落点位置的编码、代理分数及可用验证集精度，同时在本地保存 LLM 修改推理解释与去重标记）。
+     - `inertia`：惯性轨迹记录 `InertiaRecord`（包含上一轮原位置、上一轮实际落点位置以及触发去重变异时 LLM 原始提议编码的代理分数与可用验证集精度，同时在本地保存 LLM 修改推理解释与去重标记）。
    - 群体共享全局最优快照 `gbest`。两个已真实查询快照之间的优劣比较以**真实验证集精度为主键**，精度完全相等时以**代理指标为次键**。
 
 2. **初始化步骤**
@@ -65,25 +65,33 @@ LLM-PSO-NAS 是一种融合**大语言模型（LLM）拓扑推理**、**粒子�
 每次 LLM 调用采用统一的**六段式英文动态提示词框架**：
 1. **角色定义（Role Definition）**：定义深度学习架构设计与粒子群拓扑优化专家职责。
 2. **搜索空间定义（Search Space Definition）**：给出目标数据集分辨率、类别数、编码格式、5 种算子定义、Cell DAG 路径拓扑规律以及三阶段宏观骨干特征图尺寸。
-3. **思维链工作流（Chain-of-Thought Workflow）**：给出当前搜索进度 `iteration/max_iters`，指导 LLM 对每个粒子依次执行四步推理：惯性回顾（Inertia Review）、认知反思（Cognitive Reflection）、社会学习（Social Learning）与最终修改方案综合（Final Decision & Modification Log Synthesis）。
-4. **输出格式与新颖性约束（Output Format Constraints）**：约束严格输出 JSON 对象，每个粒子条目按 `particle_id -> reason -> new_encoding` 字段顺序排列（先完成完整逐边修改推理解释，再给出新编码），并要求生成的新编码与该粒子的 `current`、上一轮原编码、`pbest`、`gbest` 以及同批次内其余粒子的新编码均保持互异。
+3. **思维链工作流（Chain-of-Thought Workflow）**：给出当前搜索进度 `iteration/max_iters`，指导 LLM 对每个粒子依次执行四步推理：
+   - **惯性回顾（Inertia Review）**：当上一轮触发过去重变异时，解耦分析预期修改（`previous -> llm_duplicate`）与随机扰动（`llm_duplicate -> current`）的性能影响，并避免回退到已评估的 `llm_duplicate`；
+   - **认知反思（Cognitive Reflection）与 `$k - 1$` 定量采纳法则**：若当前编码与 `pbest` 存在 $k \ge 1$ 条差异边，最多采纳其中 $k - 1$ 条差异边算子（若采纳全部 $k$ 条，则必须同时修改其余 $6 - k$ 条相同边中的至少 1 条）；
+   - **社会学习（Social Learning）、`$k - 1$` 定量采纳法则与 1-hop 禁忌避让**：同样按 `$k - 1$` 法则部分采纳 `gbest` 的优势拓扑算子，并避开 `gbest` 周围已探明的 1-hop 禁忌邻居；
+   - **最终决策、前置边草稿与差异见证（Pre-Commit Edge Draft & Novelty Witness）**：先输出完整修改理由，再显式写出 6 条边算子并逐项核验差异见证边，最后序列化新编码。
+4. **输出格式与新颖性约束（Output Format Constraints）**：约束严格输出 JSON 对象，每个粒子条目按 `particle_id -> reason -> draft_edges -> novelty_witness -> new_encoding` 字段顺序排列（先完成修改推理解释，再显式落盘 6 条目标边算子 `draft_edges`，在 `novelty_witness` 中对每个禁重参考编码指明至少 1 条算子不等的见证边 `(i->j) my_op!=ref_op`，最后提交 `new_encoding`），硬性禁止重复该粒子的 `current`、上一轮原编码、上一轮触发去重的 `LLM-Proposed Duplicate Encoding`、`pbest`、`gbest`、`[Social]` 中列出的 `gbest` 1-hop 禁忌邻居以及同批次其余粒子的新编码。
 5. **粒子批次状态（Particle Mini-Batch）**：逐个展示批次内粒子的当前编码、逐边算子拆解、当前代理分数与当前验证集精度（仅代理评估位置记为 `Not queried`），并附上三组结构化对比块：
-   - **[Inertia]**：当前编码与上一轮原编码的逐边算子差异、代理分数差值及验证集精度对比；
+   - **[Inertia]**：未触发去重变异时，展示上一轮原编码与当前落点编码的逐边差异及双指标对比；当上一轮触发去重变异时，精简展示**上一轮原编码（`Previous Original Encoding`）**、**LLM 提出的重复编码（`LLM-Proposed Duplicate Encoding (Forbidden)`）**与**随机变异后的当前编码（`Randomly Mutated Current Encoding`）**三个编码、两段单行边转移（`previous -> llm_duplicate` 与 `llm_duplicate -> current`）以及三组代理指标与可用真实精度对比（不拼接上轮长篇 `reason` 或冗余文字说明）；
    - **[Cognitive]**：当前编码与个体最优 `pbest` 的逐边算子差异、代理分数差值及验证集精度对比；
-   - **[Social]**：当前编码与全局最优 `gbest` 的逐边算子差异、代理分数差值及验证集精度对比。
-6. **任务指令（Task）**：指令 LLM 为批次内全部粒子输出完整修改理由与改进编码。响应解析器内置 JSON 提取清理、单算子近似拼写修复，以及多次解析异常后的单边随机变异兜底机制。
+   - **[Social]**：当前编码与全局最优 `gbest` 的逐边算子差异、代理分数差值、验证集精度对比，以及按边聚合的 **`gbest` 已探明 1-hop 邻域局部禁忌表**（列出每个单边邻居的禁忌算子、已测指标与剩余未探索 1-hop 算子）。
+6. **任务指令（Task）**：指令 LLM 为批次内全部粒子依次输出 `reason`、`draft_edges`、`novelty_witness` 与 `new_encoding`。响应解析器内置 JSON 提取清理、单算子近似拼写修复、`draft_edges` 结构化回退恢复，以及多次解析异常后的单边随机变异兜底机制。
 
 ---
 
 ## 5. 编码去重与逐边随机邻域变异
 
-对每个粒子获得的提议编码 $x_{\text{new}}$，按以下流程执行去重与代理指标获取：
+对每个粒子获得的提议编码 $x_{\text{llm}}$，按以下流程执行去重与代理指标获取：
 
 1. **去重检查与逐边随机邻域变异**
-   - **变异触发条件**：当 $x_{\text{new}}$ 已存在于真实查询档案 `queried_val_archive` 中，或 $x_{\text{new}}$ 与该粒子当前位置编码 `current.arch_str` 相同时，进入循环随机邻域变异。
+   - **变异触发条件**：当满足以下任一无效重复条件时，进入循环随机邻域变异：
+     1. $x_{\text{llm}}$ 已存在于真实查询档案 `queried_val_archive` 中；
+     2. $x_{\text{llm}}$ 与该粒子当前位置编码 `current.arch_str` 相同；
+     3. $x_{\text{llm}}$ 已存在于仅代理评估池 `proxy_only_archive` 中，且其已缓存代理分**不足以触发该粒子的 `(pbest, gbest)` 查询门控**（即不优于个体 `pbest` 且未进入社会纠偏带或全局容忍近邻带）。
+   - **重复编码指标保底记录**：触发变异前，确保 $x_{\text{llm}}$ 的代理分数已写入 `evaluated_proxy_archive`（若已在 `queried_val_archive` 中则同时记录其真实验证集精度），供下一轮三编码 `[Inertia]` 提示词对比使用。
    - **条件二项逐边变异机制**：每次迭代对 6 条有向边独立以小概率 $p_m$（默认 $p_m = 1/6$）判定是否变异（限定单步至少选中 1 条边），被选中的边从其余 4 种候选算子中等概率随机替换，从而在单步内按二项分布自然覆盖 1-hop、2-hop 及多跳协同邻域。
-   - **连通保持与循环终止**：每次变异生成的候选需满足节点 `0 -> 3` 存在有效连通路径；若该连通候选仍位于禁止集合（`queried_val_archive` $\cup$ `{current.arch_str}`）内，则以该候选为新锚点继续下一轮变异向外扩展邻域，直至获得位于禁止集合之外的连通编码（循环达 `1000` 步上限时由全空间随机合法采样兜底）。
-   - **直接保留路径**：若初始 $x_{\text{new}}$ 位于禁止集合之外，则直接保留该编码进入下一步。
+   - **连通保持与循环终止**：每次变异生成的候选需满足节点 `0 -> 3` 存在有效连通路径；禁止集合由 `queried_val_archive`、`{current.arch_str, x_llm}` 以及 `proxy_only_archive` 中所有不足以触发该粒子查询门控的低代理分编码共同组成。若某步连通候选仍位于禁止集合内，则以该候选为新锚点继续下一轮变异向外扩展邻域，直至获得位于禁止集合之外的连通编码（循环达 `1000` 步上限时由全空间随机合法采样兜底）。
+   - **直接保留路径**：若初始 $x_{\text{llm}}$ 为首次出现的新编码，或虽在 `proxy_only_archive` 中但仍满足当前粒子的查询门控阈值，则直接保留该编码进入下一步。
 
 2. **代理指标复用与计算**
    - 若去重后的编码已存在于 `evaluated_proxy_archive`（仅做过代理评估的架构），直接读取复用已缓存的代理指标 $s_{\text{new}}$；
