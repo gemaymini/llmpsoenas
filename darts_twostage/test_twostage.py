@@ -1,4 +1,8 @@
 import json
+import pickle
+import sys
+
+import numpy as np
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +11,7 @@ from unittest.mock import patch
 
 import torch
 
-from .data import loader, split
+from .data import checksum, loader, read_data, split
 from .evaluate import evaluate
 from .runtime import load
 from .search import Validation, search_inputs
@@ -25,6 +29,52 @@ def tiny_data():
 
 
 class SupernetTests(unittest.TestCase):
+    def test_additional_datasets(self):
+        from .train import main as training
+        from .search import main as searching
+
+        for dataset, classes, size in [("cifar100", 100, 32), ("imagenet16-120", 120, 16)]:
+            with self.subTest(dataset=dataset), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                rng = np.random.default_rng(123)
+                labels = np.arange(classes * 2) % classes
+                batch = rng.integers(256, size=(len(labels), 3*size*size), dtype=np.uint8)
+                hashes = []
+                if dataset == "cifar100":
+                    folder = root / "cifar-100-binary"
+                    folder.mkdir()
+                    rows = np.column_stack((labels % 20, labels, batch)).astype(np.uint8)
+                    for name in ("train.bin", "test.bin"):
+                        rows.tofile(folder / name)
+                else:
+                    folder = root / "ImageNet16"
+                    folder.mkdir()
+                    raw = dict(labels=[*list(labels + 1), 121], data=np.vstack((batch, batch[:1])))
+                    for name in ("train_data_batch_1", "val_data"):
+                        (folder / name).write_bytes(pickle.dumps(raw))
+                    hashes.append(checksum(folder / "val_data", "md5"))
+                common = ["--dataset", dataset, "--data", work, "--device", "cpu"]
+                with patch("darts_twostage.data.IMAGENET_MD5", hashes), patch(
+                        "darts_twostage.data.VAL_MD5", hashes[0] if hashes else None):
+                    images, targets = read_data(root, dataset)
+                    self.assertEqual(tuple(images.shape), (classes*2, 3, size, size))
+                    self.assertEqual(targets.tolist(), labels.tolist())
+                    argv = ["train", *common, "--out", str(root/"net"), "--epochs", "1",
+                            "--channels", "2", "--layers", "3", "--train-limit", "8",
+                            "--valid-size", str(classes)]
+                    with patch.object(sys, "argv", argv), patch("darts_twostage.train.prepare"):
+                        training()
+                    argv = ["search", *common, "--checkpoint", str(root/"net/supernet.pt"),
+                            "--out", str(root/"pso"), "--method", "pso", "--particles", "2",
+                            "--budget", "3", "--bn-samples", "8", "--zen-channels", "2",
+                            "--zen-layers", "3", "--zen-batch", "2", "--zen-repeats", "1"]
+                    with patch.object(sys, "argv", argv):
+                        searching()
+                    saved = load(root/"pso/42/winner.pt")
+                    self.assertEqual(saved["weights"]["head.weight"].size(0), classes)
+                    result = evaluate(root/"pso", root, "cpu", expected_dataset=dataset)
+                    self.assertEqual(result["images"], classes*2)
+
     def test_disjoint_data(self):
         labels = tiny_data()[1]
         a, b = split(labels, 20, 42)
@@ -76,10 +126,10 @@ class SupernetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             args = SimpleNamespace(data=root, device="cpu", channels=4, layers=3,
-                                   valid_size=10, seed=7, train_limit=24, batch_size=8,
+                                   dataset="cifar10", valid_size=10, seed=7, train_limit=24, batch_size=8,
                                    workers=0, epochs=2, out=root/"a", lr=.02,
                                    log_every=0, download=False, resume=True)
-            with patch("darts_twostage.train.prepare"), patch("darts_twostage.train.read_cifar", return_value=data):
+            with patch("darts_twostage.train.prepare"), patch("darts_twostage.train.read_data", return_value=data):
                 train(args)
                 args.out = root/"b"
                 calls = 0
@@ -107,7 +157,7 @@ class SupernetTests(unittest.TestCase):
                     "--budget", "4", "--bn-samples", "8", "--batch-size", "4",
                     "--zen-channels", "4", "--zen-layers", "3", "--zen-batch", "2",
                     "--zen-repeats", "1"]
-            with patch.object(sys, "argv", argv), patch("darts_twostage.search.read_cifar", return_value=data) as read:
+            with patch.object(sys, "argv", argv), patch("darts_twostage.search.read_data", return_value=data) as read:
                 search()
                 self.assertNotIn("test", read.call_args.kwargs)
             report = json.loads((output/"42/result.json").read_text())
@@ -115,9 +165,9 @@ class SupernetTests(unittest.TestCase):
             self.assertNotIn("test", report["summary"])
             self.assertEqual(report["summary"]["validation"],
                              max(e["validation"] for e in report["events"] if e["validation"] is not None))
-            with patch("darts_twostage.evaluate.read_cifar", return_value=data) as read_test:
+            with patch("darts_twostage.evaluate.read_data", return_value=data) as read_test:
                 result = evaluate(output, root, "cpu", batch_size=10)
-                read_test.assert_called_once_with(root, test=True)
+                read_test.assert_called_once_with(root, "cifar10", test=True)
             self.assertEqual(result["runs"][0]["best"], report["summary"]["best"])
 
 

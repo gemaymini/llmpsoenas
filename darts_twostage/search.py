@@ -9,7 +9,7 @@ from time import monotonic
 
 import torch
 
-from .data import checksum, loader, read_cifar
+from .data import CLASSES, checksum, loader, read_data
 from .network import zen
 from .optimizer import Config, Search
 from .proposals import API, DiscretePSO, Transcript, interactive
@@ -67,19 +67,22 @@ def search_inputs(args):
     if ckpt.get("kind") != "darts-supernet-v1":
         raise ValueError("Stage two requires the completed supernet.pt")
     cfg = ckpt["settings"]
-    model = Supernet(cfg["channels"], cfg["layers"])
+    dataset = cfg.get("dataset", "cifar10")
+    if args.dataset and args.dataset != dataset:
+        raise ValueError(f"Selected {args.dataset} but checkpoint uses {dataset}")
+    model = Supernet(cfg["channels"], cfg["layers"], CLASSES[dataset])
     model.load_state_dict(ckpt["weights"])
     model.requires_grad_(False).eval()
-    data = read_cifar(args.data)
+    data = read_data(args.data, dataset)
     if fingerprint(data) != cfg["data_sha256"]:
-        raise ValueError("CIFAR training files differ from the supernet training set")
+        raise ValueError("Dataset training files differ from the supernet training set")
     train, valid = ckpt["train_ids"], ckpt["valid_ids"]
     if set(train.tolist()) & set(valid.tolist()):
         raise ValueError("Overlapping train and validation splits")
     if not 1 <= args.bn_samples <= len(train):
         raise ValueError("Set --bn-samples between 1 and the training split size")
-    calibration = loader(data, train[:args.bn_samples], args.batch_size, args.workers)
-    validation = loader(data, valid, args.batch_size, args.workers)
+    calibration = loader(data, train[:args.bn_samples], args.batch_size, args.workers, dataset=dataset)
+    validation = loader(data, valid, args.batch_size, args.workers, dataset=dataset)
     print(f"supernet={args.checkpoint} calibration={args.bn_samples} validation={len(valid)}", flush=True)
     return model, calibration, validation, cfg
 
@@ -109,6 +112,9 @@ def run(args):
     if args.method != "random" and args.zen_device != "cpu":
         device_for(args.zen_device)
     model, calibration, validation, training = search_inputs(args)
+    dataset = training.get("dataset", "cifar10")
+    if dataset != "cifar10":
+        proxy.update(classes=CLASSES[dataset], side=16 if dataset == "imagenet16-120" else 32)
     signature = checksum(args.checkpoint)
     settings = dict(method=args.method, checkpoint_sha256=signature, training=training,
                     device=str(device), batch_size=args.batch_size, bn_samples=args.bn_samples,
@@ -126,6 +132,7 @@ def run(args):
             continue
         source = proposer(args, seed, out)
         evaluator = Validation(model, calibration, validation, device, out, proxy)
+        evaluator.dataset = dataset
         resumed = evaluator.path.exists()
         optimizer = Search(evaluator, evaluator.score, config, seed)
         start = monotonic()
@@ -152,6 +159,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", choices=CLASSES)
     parser.add_argument("--data", type=Path, default=Path("darts_twostage/data"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, default=Path("darts_twostage/runs/train/supernet.pt"))

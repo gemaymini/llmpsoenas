@@ -65,7 +65,7 @@ class Cell(nn.Module):
 
 
 class Network(nn.Module):
-    def __init__(self, key, channels=32, layers=8, proxy=False):
+    def __init__(self, key, channels=32, layers=8, proxy=False, classes=10):
         super().__init__()
         if channels < 2 or channels % 2 or layers < 3:
             raise ValueError("Expected even channels >= 2 and at least three layers")
@@ -83,7 +83,7 @@ class Network(nn.Module):
                                    channels, previous, reduce, proxy))
             previous = reduce
             c0, c1 = c1, channels*4
-        self.head = nn.Linear(c1, 10)
+        self.head = nn.Linear(c1, classes)
 
     def features(self, images):
         a = b = self.stem(images)
@@ -96,14 +96,14 @@ class Network(nn.Module):
 
 
 @torch.no_grad()
-def zen(key, channels=16, layers=8, batch=32, repeats=8, device="cpu"):
+def zen(key, channels=16, layers=8, batch=32, repeats=8, device="cpu", side=32, classes=10):
     """Use the same noise scale, BN adjustment and fixed proxy seed as LLM-PSO-NAS."""
     if min(batch, repeats) <= 0:
         raise ValueError("Zen batch and repeats must be positive")
     # Isolate construction, weights and noise from the search RNG.
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(42)
-        model = Network(key, channels, layers, proxy=True).to(device)
+        model = Network(key, channels, layers, proxy=True, classes=classes).to(device)
         generator = torch.Generator(device=device).manual_seed(42)
         convs = [m for m in model.modules() if isinstance(m, nn.Conv2d)]
         bns = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
@@ -113,7 +113,7 @@ def zen(key, channels=16, layers=8, batch=32, repeats=8, device="cpu"):
                 conv.weight.normal_(generator=generator)
             for bn in bns:
                 bn.reset_running_stats()
-            x = torch.randn(batch, 3, 32, 32, generator=generator, device=device)
+            x = torch.randn(batch, 3, side, side, generator=generator, device=device)
             noise = torch.randn(x.shape, generator=generator, device=device)
             diff = model.features(x) - model.features(x + 0.01*noise)
             delta = diff.abs().flatten(1).sum(1).mean()

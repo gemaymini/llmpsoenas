@@ -36,7 +36,7 @@ class ChoiceCell(nn.Module):
 
 
 class Supernet(nn.Module):
-    def __init__(self, channels=16, layers=8):
+    def __init__(self, channels=16, layers=8, classes=10):
         super().__init__()
         if channels < 2 or channels % 2 or layers < 3:
             raise ValueError("Require positive even channels and at least three cells")
@@ -51,7 +51,7 @@ class Supernet(nn.Module):
                 channels *= 2
             self.cells.append(ChoiceCell(c0, c1, channels, previous, reduction))
             c0, c1, previous = c1, 4 * channels, reduction
-        self.head = nn.Linear(c1, 10)
+        self.head = nn.Linear(c1, classes)
 
     def forward(self, images, key):
         edges = decode(key)
@@ -63,7 +63,7 @@ class Supernet(nn.Module):
     def extract(self, key):
         """Copy just the selected weights/buffers. Calibration cannot affect the next candidate."""
         edges = decode(key)
-        subnet = Network(key, self.channels, self.layers)
+        subnet = Network(key, self.channels, self.layers, classes=self.head.out_features)
         subnet.stem.load_state_dict(self.stem.state_dict())
         subnet.head.load_state_dict(self.head.state_dict())
         for cell, target in zip(self.cells, subnet.cells):

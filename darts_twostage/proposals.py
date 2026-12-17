@@ -23,7 +23,9 @@ def make_prompt(search, batch):
     state = dict(iteration=search.iteration, max_iterations=search.cfg.iterations,
                  remaining=search.cfg.budget - len(search.valid),
                  gbest=snapshot(search.best), particles=states)
-    return f"""Propose the next DARTS positions for CIFAR-10 as a discrete PSO optimizer.
+    dataset = getattr(search.oracle, "dataset", "cifar10")
+    name = {"cifar10": "CIFAR-10", "cifar100": "CIFAR-100", "imagenet16-120": "ImageNet16-120"}[dataset]
+    return f"""Propose the next DARTS positions for {name} as a discrete PSO optimizer.
 Each key has 24 digits. First four triples are nodes 2..5 of the normal cell,
 last four are the same in the reduction cell. Each triple is parent-pair index,
 op for lower source, op for higher source. Indices start at 0.

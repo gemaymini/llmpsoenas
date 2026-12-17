@@ -1,4 +1,4 @@
 # Use the vendor-matched PyTorch + torch_musa wheels on the S4000.
-# torchvision is only needed to reuse an existing CIFAR-10 Python distribution.
+# torchvision is only needed to reuse an existing CIFAR Python distribution.
 numpy>=1.23
 openai>=1.40

@@ -2,6 +2,22 @@
 
 LLM-PSO-NAS 是一种融合**大语言模型（LLM）拓扑推理**、**粒子群优化（PSO）群体动力学**与**零成本代理指标（Zen-Score）预算退火门控**的神经架构搜索算法。
 
+## S4000 上的两阶段 DARTS 实验
+
+先按[实验说明](darts_twostage/README.md)配置环境、准备 ImageNet16 数据并设置 `DEEPSEEK_API_KEY`。在项目根目录执行以下命令。每个数据集独立训练超网，随后用 LLM-PSO 搜索并测试最优子网。
+
+```bash
+# CIFAR-100
+DATASET=cifar100 bash darts_twostage/s4000.sh all &&
+  DATASET=cifar100 bash darts_twostage/s4000.sh test
+
+# ImageNet16-120
+DATASET=imagenet16-120 bash darts_twostage/s4000.sh all &&
+  DATASET=imagenet16-120 bash darts_twostage/s4000.sh test
+```
+
+[分阶段命令和结果路径](darts_twostage/README.md#cifar-100-和-imagenet16-120)适用于 DARTS 搜索空间。下文介绍 NAS-Bench-201 版本的算法设计。
+
 ---
 
 ## 1. 搜索空间与网络表示
