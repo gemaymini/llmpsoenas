@@ -7,8 +7,8 @@ from statistics import mean, stdev
 
 import torch
 
-from darts.network import Network
 from .data import loader, read_cifar
+from .network import Network
 from .runtime import atomic_save, device_for, load
 from .supernet import accuracy
 

@@ -3,8 +3,8 @@
 import torch
 from torch import nn
 
-from darts.network import Network, Reduce, operation, project
-from darts.space import OPS, decode
+from .network import Network, Reduce, operation, project
+from .space import OPS, decode
 
 
 class ChoiceCell(nn.Module):

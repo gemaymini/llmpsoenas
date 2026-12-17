@@ -1,4 +1,0 @@
-numpy>=1.24
-torch>=2.0
-# Only needed for --method api
-openai>=1.40

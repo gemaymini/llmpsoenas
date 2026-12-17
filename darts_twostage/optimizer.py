@@ -64,8 +64,6 @@ class Search:
         self.swarm, self.events, self.history = [], [], []
         self.best = None
         self.iteration = 0
-        if hasattr(oracle, "keys") and cfg.budget > len(oracle.keys):
-            raise ValueError("Budget exceeds the recorded search space")
 
     def _rank(self, key):
         return self.valid[key], self.scores.get(key, 0.)
@@ -134,9 +132,7 @@ class Search:
         self._sync(p)
         blocked = self.forbidden(p)
         key = proposal
-        if hasattr(self.oracle, "project"):
-            key = self.oracle.project(key, blocked, self.rng)
-        elif key in blocked:
+        if key in blocked:
             for _ in range(1000):
                 key = mutate(key, self.rng, self.cfg.mutation_rate)
                 if key not in blocked:

@@ -10,9 +10,9 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-from darts.space import sample
 from .data import DIR, loader, prepare, read_cifar, split
 from .runtime import atomic_save, bind_settings, device_for, load
+from .space import sample
 from .supernet import Supernet
 
 

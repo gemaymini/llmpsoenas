@@ -9,12 +9,12 @@ from time import monotonic
 
 import torch
 
-from darts.network import zen
-from darts.proposals import API, DiscretePSO, Transcript, interactive
-from darts.search import Config, Search
-from darts.space import genotype, sample
 from .data import checksum, loader, read_cifar
+from .network import zen
+from .optimizer import Config, Search
+from .proposals import API, DiscretePSO, Transcript, interactive
 from .runtime import atomic_save, bind_settings, device_for, load
+from .space import genotype, sample
 from .supernet import Supernet, accuracy, calibrate
 from .train import fingerprint
 

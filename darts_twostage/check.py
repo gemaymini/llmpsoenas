@@ -4,8 +4,8 @@ import argparse
 
 import torch
 
-from darts.space import OPS
 from .runtime import device_for
+from .space import OPS
 from .supernet import Supernet, calibrate
 
 

@@ -2,19 +2,17 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from darts.search import Config, Search
-from darts.proposals import DiscretePSO
 from .data import loader, split
+from .evaluate import evaluate
 from .runtime import load
 from .search import Validation, search_inputs
 from .supernet import Supernet, calibrate
 from .train import train_epoch, train
-from .evaluate import evaluate
-from types import SimpleNamespace
 
 
 def setUpModule():

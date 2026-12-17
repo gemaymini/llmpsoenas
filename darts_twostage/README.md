@@ -6,7 +6,9 @@
 
 使用已配好匹配版本的 PyTorch、torch_musa、驱动及 MUSA SDK 的环境，建议 Python 3.10 以上。参考[摩尔线程安装说明](https://github.com/MooreThreads/torch_musa)并用 `musaInfo` 检查设备。请保留厂商版 torch。依赖清单只补充 NumPy 和 OpenAI 兼容客户端。
 
-在仓库根目录执行下方命令。若用独立压缩包，先执行 `tar -xzf s4000.tar.gz && cd llmpso-darts`。包内 `darts/` 仅含搜索编码、网络算子、粒子群和提议接口四个共用模块及初始化文件。将其与 `darts_twostage/` 放在一起。
+在 `darts_twostage/` 的上一级目录执行下方命令。若用独立压缩包，先执行 `tar -xzf s4000.tar.gz && cd llmpso-darts`。只需保留 `darts_twostage/` 目录即可训练、搜索、测试和重新打包。
+
+搜索空间编码在 [space.py](space.py)，网络算子和 Zen-Score 在 [network.py](network.py)，粒子群优化器在 [optimizer.py](optimizer.py)，模型提议和回放在 [proposals.py](proposals.py)。[search.py](search.py) 仍是第二阶段入口。
 
 ```bash
 python3 -m pip install -r darts_twostage/requirements.txt
