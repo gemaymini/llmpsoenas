@@ -7,6 +7,8 @@ from dataclasses import dataclass, field, fields
 from typing import Any, Dict, Literal, Optional
 
 
+SOCIAL_MAX_PER_GROUP = 64
+
 DATASET_NUM_CLASSES = {
     "cifar10": 10,
     "cifar10-valid": 10,
@@ -199,6 +201,10 @@ class PSOConfig:
     show_nasbench201: bool = False
     seed: int = 42
     output_dir: str = "outputs"
+    # Per-particle cap for each of the two validation groups. Zero disables retrieval and repair.
+    social_max_per_group: int = 4
+    crowding_radius: int = 1
+    crowding_capacity: int = 3
 
     def __post_init__(self) -> None:
         if self.max_true_queries is not None and self.max_true_queries <= 0:
@@ -207,6 +213,13 @@ class PSOConfig:
             raise ValueError(
                 f"dedup_mutation_prob must be in (0, 1], got {self.dedup_mutation_prob}"
             )
+        if type(self.crowding_radius) is not int or not 0 <= self.crowding_radius < 6:
+            raise ValueError("crowding_radius must be an integer in [0, 5]")
+        if type(self.crowding_capacity) is not int or self.crowding_capacity < 0:
+            raise ValueError("crowding_capacity must be a nonnegative integer")
+        if (type(self.social_max_per_group) is not int
+                or not 0 <= self.social_max_per_group <= SOCIAL_MAX_PER_GROUP):
+            raise ValueError(f"social_max_per_group must be an integer in [0, {SOCIAL_MAX_PER_GROUP}]")
         if self.query_prob_delta < 0.0:
             raise ValueError(
                 f"query_prob_delta must be >= 0.0, got {self.query_prob_delta}"

@@ -226,23 +226,39 @@ M1001 80h400000v40h-400000z"/></svg></span></span></span><span class="vlist-s">�
 <hr>
 <h2 id="4-六段式动态提示词与-llm-批次演化">4. 六段式动态提示词与 LLM 批次演化</h2>
 <p>每轮迭代将 <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi></mrow><annotation encoding="application/x-tex">N</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.6833em;"></span><span class="mord mathnormal" style="margin-right:0.10903em;">N</span></span></span></span> 个粒子按 <code>llm_batch_size</code>（默认 <code>2</code>）切分为若干 mini-batch。在构建每个 mini-batch 的提示词前，先用 <code>queried_val_archive</code> 同步刷新该批粒子的已知真实精度与 <code>pbest</code>。</p>
-<p>每次 LLM 调用采用统一的<strong>六段式英文动态提示词框架</strong>：</p>
+<h3>4.1 由模型调用本地检索工具</h3>
+<p>每批开始时，程序把三个只读函数的定义放进 API 请求的 <code>tools</code> 字段，设置 <code>tool_choice=auto</code>。初始提示词的 <code>[Social]</code> 只展示 <code>gbest</code> 的真实验证精度、代理分和相对当前粒子的代理分差。样本目录、已验证编码表和全局最优结构均不预填。粒子自身的 <code>current</code>、<code>pbest</code> 和惯性记录仍按原有方式展示，即使它们恰好等于全局最优结构。</p>
 <ol>
-<li><strong>角色定义（Role Definition）</strong>：定义深度学习架构设计与粒子群拓扑优化专家职责。</li>
-<li><strong>搜索空间定义（Search Space Definition）</strong>：给出目标数据集分辨率、类别数、编码格式、5 种算子定义、Cell DAG 路径拓扑规律以及三阶段宏观骨干特征图尺寸。</li>
-<li><strong>思维链工作流（Chain-of-Thought Workflow）</strong>：给出当前搜索进度 <code>iteration/max_iters</code>，指导 LLM 对每个粒子依次执行四步推理：惯性回顾（Inertia Review）、认知反思（Cognitive Reflection）、社会学习（Social Learning）与最终修改方案综合（Final Decision &amp; Modification Log Synthesis）。</li>
-<li><strong>输出格式与新颖性约束（Output Format Constraints）</strong>：约束严格输出 JSON 对象，每个粒子条目按 <code>particle_id -&gt; reason -&gt; new_encoding</code> 字段顺序排列（先完成完整逐边修改推理解释，再给出新编码），并要求生成的新编码与该粒子的 <code>current</code>、上一轮原编码、<code>pbest</code>、<code>gbest</code> 以及同批次内其余粒子的新编码均保持互异。</li>
-<li><strong>粒子批次状态（Particle Mini-Batch）</strong>：逐个展示批次内粒子的当前编码、逐边算子拆解、当前代理分数与当前验证集精度（仅代理评估位置记为 <code>Not queried</code>），并附上三组结构化对比块：
-<ul>
-<li><strong>[Inertia]</strong>：当前编码与上一轮原编码的逐边算子差异、代理分数差值及验证集精度对比；</li>
-<li><strong>[Cognitive]</strong>：当前编码与个体最优 <code>pbest</code> 的逐边算子差异、代理分数差值及验证集精度对比；</li>
-<li><strong>[Social]</strong>：当前编码与全局最优 <code>gbest</code> 的逐边算子差异、代理分数差值及验证集精度对比。</li>
-</ul>
-</li>
-<li><strong>任务指令（Task）</strong>：指令 LLM 为批次内全部粒子输出完整修改理由与改进编码。响应解析器内置 JSON 提取清理、单算子近似拼写修复，以及多次解析异常后的单边随机变异兜底机制。</li>
+<li><strong><code>query_social(particle_id, high_count, low_count, order)</code></strong> 由模型分别决定每个粒子的高低性能样本数，任一组可取 0。程序从本次搜索的 <code>queried_val_archive</code> 按验证精度划分高低两组，选择靠近中位数且不拆分同分项的分界。精度无差异时返回空组。按 <code>performance</code> 从两端选取，或按与 <code>current</code> 的汉明距离选择 <code>nearest</code>、<code>farthest</code>。返回编码、验证精度、缓存代理分和相对当前位置的边变化。跳过该粒子当前位置及已取过的样本，可在下一轮换条件继续查。</li>
+<li><strong><code>get_gbest(particle_id)</code></strong> 按需读取全局最优编码及其单边禁忌修改。禁忌项包括已真实验证的邻居，以及缓存代理分无法通过该粒子查询门槛的邻居。</li>
+<li><strong><code>check_encodings(particle_id, encodings)</code></strong> 一次检查 1 至 8 个完整草稿编码。工具在完整档案中精确查重，标明重复、低于代理门槛、当前位置或断连等原因。模型可以改写后再次检查。仅做过代理评估且仍符合门控的其他候选可以复用。</li>
 </ol>
+<p>例如，模型可以先对粒子 0 调用 <code>query_social</code>，参数为 <code>{"particle_id":0,"high_count":3,"low_count":1,"order":"nearest"}</code>。读到工具结果后，它可以继续查询反例、检查草稿，或直接提交。程序只响应模型实际发出的调用，不自动补样。每批最多 5 轮工具交互，每轮可处理多个调用。随后以 <code>tool_choice=none</code> 请求最终提案。整个过程只查阅本次运行的两份档案及粒子状态，不接触测试集，不执行额外的代理评估或真实验证。</p>
+<p>Chat Completions 使用 <code>assistant.tool_calls</code> 和带匹配 <code>tool_call_id</code> 的 <code>role=tool</code> 消息。Responses 使用 <code>function_call</code> 与 <code>function_call_output</code>。远程运行时，模型端点会收到实际请求的工具结果。每批独立维护消息历史，续跑沿用检查点中的真实查询与代理档案。启用追踪后，<code>llm_traces.jsonl</code> 按 <code>phase</code> 记录提案和重写，<code>tool_rounds</code> 记录各轮的调用编号、参数、返回值、用量和耗时。顶层 <code>usage</code> 和 <code>latency_sec</code> 对应最后一轮模型输出。</p>
+<p>默认 <code>--social-max-per-group 4</code> 限制每批每个粒子高低两组各累计读取 4 个样本。可设为 0 至 64。设为 0 时不发送工具定义，关闭重复重写和拥挤替换，保留全局最优指标、原有去重变异和双锚点查询门控。使用不支持原生工具调用的模型端点时，可显式关闭工具。</p>
+<h3>4.2 每个粒子选择一种搜索策略</h3>
+<p>每个粒子单独选择 <code>strategy</code>，同一批粒子可以选择不同策略。提案按 <code>particle_id → strategy → direction → reason → draft_edges → novelty_witness → new_encoding</code> 给出。<code>direction</code> 是下一步可延续的宏观目标，<code>reason</code> 说明这次为何选择该策略以及哪些边要改。</p>
+<ul>
+<li><strong>惯性 <code>inertia</code></strong> 沿已有方向继续探索，例如增加输入附近的 3×3 卷积并在输出附近保留捷径。初次搜索时由模型建立方向。下一轮会展示宏观方向、实际 3×3 卷积数量变化、输入端和输出端的算子。上次提案与实际落点不一致时，另列去重变异前后的差异和测量结果。</li>
+<li><strong>认知 <code>cognitive</code></strong> 由模型判断当前方向是否有误。局部学习时，至少将一条与 <code>pbest</code> 不同的边恢复为 <code>pbest</code> 的算子，其他边可以继续调整。完整恢复时，直接提交 <code>pbest</code> 的编码。程序复用已验证快照，清空旧方向，不做重复变异，不再评估这个恢复点。只有该粒子在恢复点获得一次追加搜索，使用独立会话，只能选惯性或社会。追加候选照常查重并经过门控。</li>
+<li><strong>社会 <code>social</code></strong> 由模型调用 <code>query_social</code>，自行决定数量、排序与是否追加读取，再对照高低性能样本改进 <code>current</code>。每个可用组至少读取一个样本，可分多次读取。程序核对本粒子实际获得的工具结果。若没有可用样本，模型应改选其他策略。关闭工具后不提供社会策略。</li>
+</ul>
+<p>解析器校验策略和宏观方向，保留编码格式修复功能。普通批次格式无效时会提示模型修正一次。若仍无效，则使用随机单边变异并记录为 <code>fallback</code>。完整恢复后的追加搜索不再递归或发起重复重写。<code>llm_traces.jsonl</code> 中的 <code>after_restore</code> 对应这次追加搜索。</p>
+<h3>4.3 轮盘赌选择拥挤粒子，LLM 搜索高潜力空白区域</h3>
+<p>每轮结束时，以每个 <code>current</code> 为中心，按六条边中算子不同的条数计算汉明距离。默认 <code>--crowding-radius 1</code>，半径可设为 0 至 5。默认 <code>--crowding-capacity 3</code>，计入中心粒子，设为 0 可关闭替换。</p>
+<p>程序合并成员相同的邻域。粒子的抽取权重等于其所在各拥挤邻域超额人数之和。轮盘赌无放回地选择需要换位置的粒子。每成功换入一个候选，就从所有重叠邻域移除该编号、重算权重，并刷新下一次检索所用的种群和档案。</p>
+<p>每个选中的粒子单独发起一次 <code>social</code> 搜索。初始请求包含该粒子的 <code>current</code>、<code>pbest</code>、全局最优指标和工具定义。模型通过原生工具读取分布、样本及候选。</p>
+<ul>
+<li><code>query_distribution(particle_id)</code> 返回全体粒子的邻域人数、可用空白中心数，以及各条边上不同算子的当前占用数、历史覆盖数、验证次数和平均验证精度。<code>lift_pp</code> 为该算子验证均值与全局验证均值之差乘以 <code>n/(n+3)</code>，其中 <code>n</code> 是该算子的真实验证数。只计算过代理分的编码计入覆盖范围，不参与精度统计。</li>
+<li><code>query_social</code> 供模型读取高低性能对照。程序核对模型是否读取了本粒子的分布和每个可用的验证组。验证精度全部相同时，模型可依据种群分布与结构先验做选择。</li>
+<li><code>find_unexplored(particle_id, edge, operator, count)</code> 可按指定边和算子寻找 1 至 8 个空白区域的中心，<code>operator=any</code> 表示不限算子。工具优先展示六条边平均 <code>lift_pp</code> 较高、当前种群中算子组合较少见的候选。同一次返回的多个中心间距大于邻域半径。该统计只供参考，不能当作候选的预测精度。</li>
+<li>模型可以选择工具建议，也可以自行设计编码，调用 <code>check_encodings</code> 检查草稿，并在 <code>reason</code> 中说明种群分布和结构先验如何支持此次选择。例如，比较尚未充分覆盖的输入卷积、深层分支与直接捷径组合。</li>
+</ul>
+<p>空白区域要求候选连通，且与所有在群编码、历史真实验证编码、仅代理评估编码及本轮已换入编码的距离均大于邻域半径。最终提交时程序再次检查。模型提交不合格时允许一次修正，仍不合格则保留该粒子并尝试其他超额成员。没有空白区域、关闭原生工具、查询预算耗尽或无可抽取成员时停止。拥挤替换没有随机编码回退。</p>
+<p>换入后清空旧惯性，保留粒子编号和原 <code>pbest</code>，按第 6 节的同一门控判断是否执行真实验证。仅有代理分时不会更新最优记录。<code>llm_traces.jsonl</code> 的 <code>phase=relocate</code> 记录本次工具调用。每轮 <code>strategy_counts</code> 统计常规搜索和认知恢复后的追加搜索，<code>replacements</code> 单独记录换入前后的编码、方向、理由、距离最近已访问位置的边数、查询与 <code>pbest</code> 更新情况。</p>
 <hr>
 <h2 id="5-编码去重与逐边随机邻域变异">5. 编码去重与逐边随机邻域变异</h2>
+<p>模型可以在提交前调用 <code>check_encodings</code>。提交后，本地程序始终用规范化编码核对完整真实档案。普通搜索批次启用工具时，若命中重复，仅将冲突粒子的编号反馈给同一对话，允许一次批量重写。其他粒子的提案保持不变。重写无效或仍重复时，原提案进入下述变异流程。完整认知恢复点按第 4.2 节处理。逐粒子更新时再核对实时档案，覆盖同批前序粒子刚完成的真实查询。所有候选仍由第 6 节的门控决定是否执行真实验证。</p>
 <p>对每个粒子获得的提议编码 <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>x</mi><mtext>new</mtext></msub></mrow><annotation encoding="application/x-tex">x_{\text{new}}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.5806em;vertical-align:-0.15em;"></span><span class="mord"><span class="mord mathnormal">x</span><span class="msupsub"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.1514em;"><span style="top:-2.55em;margin-left:0em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="sizing reset-size6 size3 mtight"><span class="mord mtight"><span class="mord text mtight"><span class="mord mtight">new</span></span></span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.15em;"><span></span></span></span></span></span></span></span></span></span>，按以下流程执行去重与代理指标获取：</p>
 <ol>
 <li>

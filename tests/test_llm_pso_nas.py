@@ -29,6 +29,7 @@ from llm_pso_nas.config import (
 )
 from llm_pso_nas.llm.client import BaseLLMClient, LLMResponse, MockLLMClient, OpenAILLMClient
 from llm_pso_nas.llm.prompt import ParticleProposal, build_pso_batch_prompt, parse_llm_batch_proposals
+from llm_pso_nas.llm.social import SocialKnowledgeBase
 from llm_pso_nas.optimizer import LLMPSONASOptimizer
 from llm_pso_nas.proxies import BaseProxyEvaluator, build_proxy_evaluator, register_proxy
 from llm_pso_nas.search_space import (
@@ -139,8 +140,8 @@ class TestLLMClientAndPrompt(unittest.TestCase):
         raw_reason = json.dumps(reason).replace(r"\r\n", "\r\n").replace(r"\nThird", "\nThird")
         malformed = (
             '{"particles": [\n'
-            f'{{"particle_id": 1, "new_encoding": "{typo}", "reason": {raw_reason}, }},\n'
-            f'{{"particle_id": 0, "new_encoding": "{good}", "reason": "unchanged"}},\n'
+            f'{{"particle_id": 1, "strategy": "inertia", "direction": "test direction", "new_encoding": "{typo}", "reason": {raw_reason}, }},\n'
+            f'{{"particle_id": 0, "strategy": "inertia", "direction": "test direction", "new_encoding": "{good}", "reason": "unchanged"}},\n'
             '], }'
         )
         for template in ("{}", "Answer:\n```json\n{}\n```", "Result: {} End."):
@@ -150,8 +151,8 @@ class TestLLMClientAndPrompt(unittest.TestCase):
             ) as generate, self.assertLogs("llm_pso_nas", level="WARNING"):
                 proposals = opt._request_batch_proposals(opt.particles, iteration=1, batch_idx=0)
                 generate.assert_called_once()
-                self.assertEqual(proposals[0], ParticleProposal(0, good, "unchanged"))
-                self.assertEqual(proposals[1], ParticleProposal(1, target, reason))
+                self.assertEqual(proposals[0], ParticleProposal(0, good, "unchanged", strategy="inertia", direction="test direction"))
+                self.assertEqual(proposals[1], ParticleProposal(1, target, reason, strategy="inertia", direction="test direction"))
 
     def test_ambiguous_operator_preserves_original_edge_and_checks_topology(self) -> None:
         from llm_pso_nas.particle import ArchSnapshot, Particle
@@ -162,13 +163,13 @@ class TestLLMClientAndPrompt(unittest.TestCase):
         ambiguous = target.replace("skip_connect", "nor_conv_3x1")
         with self.assertLogs("llm_pso_nas", level="WARNING") as logs:
             proposals = parse_llm_batch_proposals(
-                json.dumps([{"particle_id": 7, "new_encoding": ambiguous}]), [particle]
+                json.dumps([{"particle_id": 7, "strategy": "inertia", "direction": "test direction", "new_encoding": ambiguous}]), [particle]
             )
         self.assertEqual(proposals[7].new_arch, target)
         self.assertIn("restored original", logs.output[0])
         with self.assertRaisesRegex(ValueError, "particle_id=7"):
             parse_llm_batch_proposals(
-                json.dumps([{"particle_id": 7, "new_encoding": ambiguous.replace("~2", "~1")}]),
+                json.dumps([{"particle_id": 7, "strategy": "inertia", "direction": "test direction", "new_encoding": ambiguous.replace("~2", "~1")}]),
                 [particle],
             )
 
@@ -432,7 +433,9 @@ class ScriptedDuplicateLLM(BaseLLMClient):
     def __init__(self) -> None:
         self.prompts_seen: list[str] = []
 
-    def generate(self, user_prompt: str, system_prompt=None) -> LLMResponse:
+    def generate(self, user_prompt: str, system_prompt=None, *, tools=None) -> LLMResponse:
+        if user_prompt.startswith("Your proposals"):
+            return self.last_response  # Force a repeated hit even after rewrite.
         self.prompts_seen.append(user_prompt)
         # Extract each particle ID and its pbest encoding (which is guaranteed already queried!)
         import re
@@ -453,11 +456,12 @@ class ScriptedDuplicateLLM(BaseLLMClient):
             items.append(
                 {
                     "particle_id": pid,
-                    "new_encoding": dup_arch,
+                    "strategy": "inertia", "direction": "test direction", "new_encoding": dup_arch,
                     "reason": long_explanation,
                 }
             )
-        return LLMResponse(content=json.dumps({"particles": items}, ensure_ascii=False))
+        self.last_response = LLMResponse(content=json.dumps({"particles": items}, ensure_ascii=False))
+        return self.last_response
 
 
 class FlatProxyEvaluator(BaseProxyEvaluator):
@@ -516,7 +520,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 for heading in (
                     "## 1. Role Definition",
                     "## 2. Search Space Definition",
-                    "## 3. Chain-of-Thought Workflow",
+                    "## 3. Search Strategy Selection",
                     "## 4. Output Format Constraints",
                     "## 5. Particle Mini-Batch [Particle Encoding, Inertia, Cognitive, Social]",
                     "## 6. Task",
@@ -602,9 +606,11 @@ class TestLLMPSOIntegration(unittest.TestCase):
         self.assertNotIn("system-only details", prompt)
 
         cognitive, social = comparisons.split("**[Social]")
-        for block, ref in ((cognitive, "pbest"), (social, "gbest")):
-            self.assertIn(f"current encoding uses `avg_pool_3x3`, {ref} uses `skip_connect`", block)
-            self.assertIn(f"current - {ref} = +10.000000", block)
+        self.assertIn("current encoding uses `avg_pool_3x3`, pbest uses `skip_connect`", cognitive)
+        self.assertIn("current - pbest = +10.000000", cognitive)
+        self.assertIn("current - gbest = +10.000000", social)
+        self.assertIn("gbest validation accuracy = 80.00%", social)
+        self.assertNotIn(original, social)
 
         # Unqueried proxy-only duplicate reports `Not queried` for llm_duplicate true accuracy
         record.llm_raw_true_val_acc = None
@@ -905,7 +911,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient())
                 replies = []
                 for moves in ((low, shared), (shared, target)):
-                    items = [{"particle_id": i, "new_encoding": a} for i, a in enumerate(moves)]
+                    items = [{"particle_id": i, "strategy": "inertia", "direction": "test direction", "new_encoding": a} for i, a in enumerate(moves)]
                     for start in range(0, 2, size):
                         replies.append(LLMResponse(json.dumps(items[start:start + size])))
                 with (
@@ -996,29 +1002,22 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(patched_defaults.model, "custom-ds-model")
             self.assertEqual(patched_defaults.api_base, "https://custom.example.com/v1")
 
-        # 2. Prompt Section 3 CoT & Section 4 JSON schema emit "reason" strictly before "new_encoding"
+        # 2. Prompt Section 3 strategy & Section 4 JSON schema emit "reason" strictly before "new_encoding"
         snap = ArchSnapshot(ops_to_arch_str(["nor_conv_3x3"] * 6), 50.0, 90.0)
         prompt = build_pso_batch_prompt([Particle(0, snap, snap)], gbest=snap)
-        section_3 = prompt.split("## 3. Chain-of-Thought Workflow")[1].split("## 4.")[0]
-        self.assertIn("analyze the improvement rationale and direction for this particle", section_3)
-        self.assertIn("which modifications have been beneficial and which have been harmful", section_3)
-        self.assertIn("which network structures are beneficial across the global search space", section_3)
-        self.assertIn("at most `k - 1`", section_3)
-        self.assertNotIn("counterproductive", section_3)
+        section_3 = prompt.split("## 3. Search Strategy Selection")[1].split("## 4.")[0]
+        self.assertIn("Choose exactly one strategy per particle", section_3)
+        self.assertIn("macro direction", section_3)
+        self.assertIn("restore pbest exactly", section_3)
+        self.assertIn("`query_social`", section_3)
         section_4 = prompt.split("## 4. Output Format Constraints")[1].split("## 5.")[0]
         self.assertLess(section_4.index('"reason"'), section_4.index('"draft_edges"'))
         self.assertLess(section_4.index('"draft_edges"'), section_4.index('"novelty_witness"'))
         self.assertLess(section_4.index('"novelty_witness"'), section_4.index('"new_encoding"'))
-        for ref_label in (
-            "`Current Encoding`",
-            "`Previous Original Encoding`",
-            "`LLM-Proposed Duplicate Encoding`",
-            "`pbest Encoding`",
-            "`gbest Encoding`",
-            "`k - 1` Quantitative Partial-Adoption Rule",
-            "Explored 1-Hop Neighborhood Tabu Around gbest",
-            "mutually distinct `new_encoding`",
-        ):
+        self.assertLess(section_4.index('"strategy"'), section_4.index('"direction"'))
+        self.assertLess(section_4.index('"direction"'), section_4.index('"reason"'))
+        for ref_label in ("current", "previous", "LLM-Proposed Duplicate Encoding", "pbest",
+                          "gbest", "other drafts", "previously validated cells"):
             self.assertIn(ref_label, section_4)
 
         mock_resp = MockLLMClient(seed=42).generate(prompt)
@@ -1064,9 +1063,10 @@ class TestLLMPSOIntegration(unittest.TestCase):
             # Iter 2: repeat hop1_low_proxy (now in proxy_only_archive & below gate) -> MUST mutate + 3-encoding inertia!
             # Iter 3: propose init_arch (already true-queried gbest) -> MUST mutate + 3-encoding inertia with true acc!
             replies = [
-                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r1", "new_encoding": hop1_low_proxy}])),
-                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r2", "new_encoding": hop1_low_proxy}])),
-                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r3", "new_encoding": init_arch}])),
+                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r1", "strategy": "inertia", "direction": "test direction", "new_encoding": hop1_low_proxy}])),
+                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r2", "strategy": "inertia", "direction": "test direction", "new_encoding": hop1_low_proxy}])),
+                LLMResponse(json.dumps([{"particle_id": 0, "reason": "r3", "strategy": "inertia", "direction": "test direction", "new_encoding": init_arch}])),
+                LLMResponse("invalid repair"),  # Retain original r3 and mutate.
             ]
             with (
                 patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=[init_arch]),
@@ -1079,11 +1079,11 @@ class TestLLMPSOIntegration(unittest.TestCase):
             # Iter 1 was first-time evaluation -> 0 dedup; Iter 2 (below-gate proxy-only repeat) & Iter 3 (queried repeat) -> 1 dedup each
             self.assertEqual([h.num_dedup_mutations_this_iter for h in res.history], [0, 1, 1])
 
-            # Check Iter 2 prompt: hop1_low_proxy is now a below-gate 1-hop neighbor of gbest -> listed in [Social] 1-hop tabu!
+            # Tabu information is fetched only through a tool, never pasted into the prompt.
             iter2_prompt = opt.llm_traces[1]["prompt"]
-            self.assertIn("Explored 1-Hop Neighborhood Tabu Around gbest (1/24", iter2_prompt)
-            self.assertIn("Edge (0->1) [gbest=`nor_conv_3x3`]: tabu `avg_pool_3x3`", iter2_prompt)
-            self.assertIn("Val=Not queried", iter2_prompt)
+            self.assertIn("get_gbest", iter2_prompt)
+            self.assertNotIn("Explored 1-Hop Neighborhood Tabu", iter2_prompt)
+            self.assertNotIn("Val=Not queried", iter2_prompt)
             # Iter 1 did NOT mutate, so Iter 2 [Inertia] uses 2-encoding format
             self.assertNotIn("LLM-Proposed Duplicate Encoding (Forbidden):", iter2_prompt)
 
@@ -1101,15 +1101,18 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertEqual(final_inertia.llm_raw_proxy_score, 180.0)
             self.assertEqual(final_inertia.llm_raw_true_val_acc, 90.0)
 
-            # Also verify _collect_gbest_1hop_tabu_for_particle includes queried & below-gate 1-hop, but excludes gate-eligible proxy-only 1-hop
             opt.benchmark.queried_val_archive[hop1_queried] = 88.5
             opt.evaluated_proxy_archive[hop1_queried] = 170.0
             opt.evaluated_proxy_archive[hop1_gate_eligible] = 175.0
-            tabu_list = opt._collect_gbest_1hop_tabu_for_particle(opt.particles[0])
-            tabu_archs = {s.arch_str for s in tabu_list}
-            self.assertIn(hop1_queried, tabu_archs)
-            self.assertIn(hop1_low_proxy, tabu_archs)
-            self.assertNotIn(hop1_gate_eligible, tabu_archs)
+            kb = SocialKnowledgeBase(
+                bench.queried_val_archive, opt.evaluated_proxy_archive, opt.particles,
+                opt.gbest, 4, opt._passes_proxy_gate_threshold,
+            )
+            tabu = kb.execute("get_gbest", '{"particle_id":0}')["tabu"]
+            by_op = {entry["op"]: entry["reason"] for entry in tabu if entry["edge"] == "0->1"}
+            self.assertEqual(by_op["nor_conv_1x1"], "already_queried")
+            self.assertEqual(by_op["avg_pool_3x3"], "below_proxy_gate")
+            self.assertNotIn("skip_connect", by_op)
 
         # Verify parser prioritizes corrected `new_encoding` over `draft_edges`, and recovers from `draft_edges` if `new_encoding` is broken
         p_dummy = Particle(0, ArchSnapshot(init_arch, 180.0, 90.0), ArchSnapshot(init_arch, 180.0, 90.0))
@@ -1125,7 +1128,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     "reason": "self-corrected on 2->3 after witness audit",
                     "draft_edges": draft_dict,
                     "novelty_witness": "vs gbest: adjusted (2->3) to nor_conv_1x1",
-                    "new_encoding": corrected_arch,
+                    "strategy": "inertia", "direction": "test direction", "new_encoding": corrected_arch,
                 }]
             }),
             [p_dummy],
@@ -1139,7 +1142,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     "reason": "broken final string recovered from draft_edges",
                     "draft_edges": draft_dict,
                     "novelty_witness": "vs gbest: (0->2) nor_conv_1x1!=nor_conv_3x3",
-                    "new_encoding": "|truncated_invalid_string|",
+                    "strategy": "inertia", "direction": "test direction", "new_encoding": "|truncated_invalid_string|",
                 }]
             }),
             [p_dummy],
@@ -1309,7 +1312,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertIn("early_stopping", res_es_budget.stop_reason)
             self.assertEqual(res_es_budget.total_unique_true_queries, 100)
             self.assertEqual(opt_es.benchmark.total_val_query_calls, 100)
-            self.assertEqual(len(opt_es.llm_traces), 12)
+            self.assertEqual([t["phase"] for t in opt_es.llm_traces], ["propose", "social_repair"] * 12)
             last = res_es_budget.history[-1]
             self.assertEqual(last.num_archive_queries_this_iter, 84)
             self.assertEqual(last.total_unique_true_queries, 100)
@@ -1357,7 +1360,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             bench = MockNASBench201Evaluator()
             opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient(seed=1), save_llm_traces=False)
             replies = [
-                LLMResponse(json.dumps([{"particle_id": 0, "new_encoding": arch, "reason": "step"}]))
+                LLMResponse(json.dumps([{"particle_id": 0, "strategy": "inertia", "direction": "test direction", "new_encoding": arch, "reason": "step"}]))
                 for arch in round_moves
             ]
             with (
@@ -1629,11 +1632,11 @@ class FaultInjectedMockLLMClient(MockLLMClient):
         self.fail_on_call = fail_on_call
         self.call_count = 0
 
-    def generate(self, user_prompt: str, system_prompt=None) -> LLMResponse:
+    def generate(self, user_prompt: str, system_prompt=None, *, tools=None) -> LLMResponse:
         self.call_count += 1
         if self.fail_on_call is not None and self.call_count == self.fail_on_call:
             raise RuntimeError(f"Simulated network failure on LLM call #{self.call_count}")
-        return super().generate(user_prompt=user_prompt, system_prompt=system_prompt)
+        return super().generate(user_prompt=user_prompt, system_prompt=system_prompt, tools=tools)
 
 
 class TestSearchResume(unittest.TestCase):
@@ -1699,7 +1702,7 @@ class TestSearchResume(unittest.TestCase):
                         pso=PSOConfig(
                             num_particles=6,
                             llm_batch_size=2,  # 3 mini-batches per iteration
-                            max_iters=4,  # 12 total LLM calls
+                            max_iters=4,  # 12 normal batches, plus any pbest follow-ups
                             warmup_iters=2,
                             early_stop_patience=5,
                             gbest_update_mode=gbest_mode,  # type: ignore[arg-type]
@@ -1751,9 +1754,15 @@ class TestSearchResume(unittest.TestCase):
                 )
                 resumed_res = resumed_opt.run(resume=True)
 
-                # Only the remaining 8 calls (12 - 4) should have been executed
-                self.assertEqual(resumed_llm.call_count, 8)
-                self.assertEqual(len(trace_path.read_text(encoding="utf-8").splitlines()), 12)
+                # Resume only the outstanding batches and their single-particle follow-ups.
+                phases = [t["phase"] for t in base_opt.llm_traces]
+                self.assertEqual(phases.count("propose"), 12)
+                self.assertEqual(phases.count("after_restore"), 2)
+                self.assertEqual(resumed_llm.call_count, len(phases) - 4)
+                self.assertEqual([t["phase"] for t in resumed_opt.llm_traces], phases)
+                self.assertEqual([t["tool_rounds"] for t in resumed_opt.llm_traces],
+                                 [t["tool_rounds"] for t in base_opt.llm_traces])
+                self.assertEqual(len(trace_path.read_text(encoding="utf-8").splitlines()), len(phases))
                 self.assertEqual(
                     self._strip_elapsed(resumed_res.to_dict()),
                     self._strip_elapsed(base_res.to_dict()),
@@ -1944,11 +1953,11 @@ class TestSearchResume(unittest.TestCase):
             orig_generate = MockLLMClient.generate
             call_counter = {"n": 0}
 
-            def flaky_generate(self_client, user_prompt: str, system_prompt=None):
+            def flaky_generate(self_client, user_prompt: str, system_prompt=None, *, tools=None):
                 call_counter["n"] += 1
                 if call_counter["n"] == 10:
                     raise RuntimeError("Simulated mid-seed crash on call #10")
-                return orig_generate(self_client, user_prompt, system_prompt)
+                return orig_generate(self_client, user_prompt, system_prompt, tools=tools)
 
             with patch.object(MockLLMClient, "generate", flaky_generate):
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -1963,9 +1972,9 @@ class TestSearchResume(unittest.TestCase):
             # Resume multi-seed run passing ONLY `--resume <dir>` (auto-restoring planned_seeds & config)
             resumed_calls = {"n": 0}
 
-            def counting_generate(self_client, user_prompt: str, system_prompt=None):
+            def counting_generate(self_client, user_prompt: str, system_prompt=None, *, tools=None):
                 resumed_calls["n"] += 1
-                return orig_generate(self_client, user_prompt, system_prompt)
+                return orig_generate(self_client, user_prompt, system_prompt, tools=tools)
 
             with patch.object(MockLLMClient, "generate", counting_generate):
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -1994,9 +2003,9 @@ class TestSearchResume(unittest.TestCase):
             # Expand seed range to 200-203 with --resume: seeds 200-202 skipped, only seed 203 runs
             expand_calls = {"n": 0}
 
-            def counting_expand(self_client, user_prompt: str, system_prompt=None):
+            def counting_expand(self_client, user_prompt: str, system_prompt=None, *, tools=None):
                 expand_calls["n"] += 1
-                return orig_generate(self_client, user_prompt, system_prompt)
+                return orig_generate(self_client, user_prompt, system_prompt, tools=tools)
 
             with patch.object(MockLLMClient, "generate", counting_expand):
                 with contextlib.redirect_stdout(io.StringIO()):

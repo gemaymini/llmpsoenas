@@ -3,7 +3,7 @@
 Implements the exact 6-section dynamic PSO prompt framework in English:
 1. Role Definition
 2. Search Space Definition (encoding, candidate ops, cell DAG topology, macro network)
-3. Chain-of-Thought Workflow
+3. Search Strategy Selection
 4. Output Format Constraints
 5. Particle Mini-Batch [Particle Encoding, Inertia, Cognitive, Social]
 6. Task
@@ -31,7 +31,6 @@ from ..search_space.nasbench201 import (
     NAS_BENCH_201_OPS,
     NASBench201Space,
     arch_str_to_ops,
-    diff_architectures,
     extract_arch_str_from_text,
     format_comparison_diff,
     format_transition_diff,
@@ -49,12 +48,17 @@ class ParticleProposal:
     new_arch: str
     reason: str
     is_fallback: bool = False
+    strategy: str = ""
+    direction: str = ""
+
+    def restores(self, particle: Particle) -> bool:
+        return self.strategy == "cognitive" and self.new_arch == particle.pbest.arch_str
 
 
 def _format_comparison(
     curr: ArchSnapshot, ref: ArchSnapshot, ref_name: str, proxy_name: str
 ) -> str:
-    """Compare the actual current position with the previous position, pbest or gbest."""
+    """Compare the actual current position with the previous position or pbest."""
     diff_str = format_comparison_diff(curr.arch_str, ref.arch_str, ref_name=ref_name)
     proxy_delta = curr.proxy_score - ref.proxy_score
     return (
@@ -65,6 +69,26 @@ def _format_comparison(
         f"current = {format_proxy_score(curr.proxy_score)} (current - {ref_name} = {proxy_delta:+.6f})\n"
         f"  - True Performance (Validation Accuracy) Comparison: {ref_name} = {format_optional_acc(ref.true_val_acc)}, "
         f"current = {format_optional_acc(curr.true_val_acc)}"
+    )
+
+
+def _macro_direction(particle: Particle) -> str:
+    """Keep the intended direction separate from the realized structural trend."""
+    ops = arch_str_to_ops(particle.current.arch_str)
+    record = particle.inertia
+    count = ops.count("nor_conv_3x3")
+    trend = str(count)
+    goal = "Choose an initial direction."
+    if record is not None:
+        previous = arch_str_to_ops(record.prev_arch)
+        trend = f"{previous.count('nor_conv_3x3')} -> {count}"
+        if record.direction:
+            goal = " ".join(record.direction.split())[:400]
+    return (
+        f"  - Macro direction: {goal}\n"
+        f"  - Actual 3x3 conv count: {trend}. "
+        f"Cell input operators (0->1, 0->2, 0->3): {ops[0]}, {ops[1]}, {ops[3]}. "
+        f"Output operators (0->3, 1->3, 2->3): {', '.join(ops[3:])}."
     )
 
 
@@ -118,89 +142,10 @@ def _format_inertia_block(inertia: InertiaRecord | None, proxy_name: str = "Zen-
     )
 
 
-def _format_gbest_1hop_tabu(
-    gbest: ArchSnapshot,
-    tabu_snaps: Sequence[ArchSnapshot],
-    proxy_name: str,
-) -> str:
-    """Format an edge-grouped local tabu table of explored 1-hop neighbors around `gbest`."""
-    by_edge: Dict[int, List[tuple[str, ArchSnapshot]]] = {}
-    seen_archs: set[str] = set()
-    for snap in tabu_snaps:
-        if snap.arch_str in seen_archs:
-            continue
-        diffs = diff_architectures(gbest.arch_str, snap.arch_str)
-        if len(diffs) != 1:
-            continue
-        seen_archs.add(snap.arch_str)
-        d = diffs[0]
-        by_edge.setdefault(d.edge_idx, []).append((d.op_b, snap))
-
-    total_tabu = len(seen_archs)
-    if total_tabu == 0:
-        return (
-            "  - Explored 1-Hop Neighborhood Tabu Around gbest:\n"
-            "    None yet (all 24 single-edge neighbors of gbest are currently unexplored)."
-        )
-
-    gbest_ops = arch_str_to_ops(gbest.arch_str)
-    lines = [
-        f"  - Explored 1-Hop Neighborhood Tabu Around gbest "
-        f"({total_tabu}/24 single-edge neighbors already evaluated — forbidden to repeat):"
-    ]
-    untouched_edges: List[str] = []
-    for edge_idx, edge_name in enumerate(EDGE_NAMES):
-        entries = by_edge.get(edge_idx, [])
-        if not entries:
-            untouched_edges.append(f"`({edge_name})`")
-            continue
-        g_op = gbest_ops[edge_idx]
-        tabu_ops = {op for op, _ in entries}
-        rem_ops = [op for op in NAS_BENCH_201_OPS if op != g_op and op not in tabu_ops]
-        tabu_desc = ", ".join(
-            f"`{op}` ({proxy_name}={format_proxy_score(snap.proxy_score)}, "
-            f"Val={format_optional_acc(snap.true_val_acc)})"
-            for op, snap in entries
-        )
-        rem_desc = (
-            ", ".join(f"`{op}`" for op in rem_ops)
-            if rem_ops
-            else "none remaining on this edge"
-        )
-        lines.append(
-            f"    - Edge ({edge_name}) [gbest=`{g_op}`]: tabu {tabu_desc} | unexplored 1-hop: {rem_desc}"
-        )
-
-    if total_tabu >= 24:
-        lines.append(
-            "    - All 24 single-edge neighbors of gbest are already tabu; differ from gbest on at least 2 edges."
-        )
-    elif untouched_edges:
-        lines.append(
-            "    - Edges with all 4 single-edge alternatives around gbest still unexplored: "
-            + ", ".join(untouched_edges)
-        )
-    return "\n".join(lines)
-
-
 def _format_cognitive_block(particle: Particle, proxy_name: str) -> str:
     return (
         f"  - pbest Encoding: `{particle.pbest.arch_str}`\n"
         + _format_comparison(particle.current, particle.pbest, "pbest", proxy_name)
-    )
-
-
-def _format_social_block(
-    particle: Particle,
-    gbest: ArchSnapshot,
-    proxy_name: str,
-    gbest_1hop_tabu: Sequence[ArchSnapshot] = (),
-) -> str:
-    return (
-        f"  - gbest Encoding: `{gbest.arch_str}`\n"
-        + _format_comparison(particle.current, gbest, "gbest", proxy_name)
-        + "\n"
-        + _format_gbest_1hop_tabu(gbest, gbest_1hop_tabu, proxy_name=proxy_name)
     )
 
 
@@ -214,8 +159,8 @@ def build_pso_batch_prompt(
     max_iters: int = 20,
     show_nasbench201: bool = False,
     input_resolution: Optional[int] = None,
-    gbest_1hop_tabu_by_particle: Optional[Dict[int, Sequence[ArchSnapshot]]] = None,
-    gbest_1hop_tabu: Optional[Sequence[ArchSnapshot]] = None,
+    social_tools: bool = True,
+    after_restore: bool = False,
 ) -> str:
     """Build the 6-section dynamic English PSO prompt for a mini-batch of particles."""
     proxy_direction = (
@@ -240,10 +185,7 @@ def build_pso_batch_prompt(
         "You are a senior Deep Learning Architect and Neural Architecture Search (NAS) expert "
         "specializing in cell-based convolutional network topology design, zero-cost proxy analysis, "
         "and Particle Swarm Optimization (PSO). Within a directed acyclic graph (DAG) cell search space, "
-        "you excel at synthesizing each particle's previous evaluations (Inertia), "
-        "its personal historical best architecture (Cognitive / `pbest`), and the swarm's global best "
-        "architecture (Social / `gbest`) to diagnose feature-flow and gradient-propagation bottlenecks "
-        "and propose high-yield architectural refinements."
+        "select a single search strategy for each particle to improve its current encoding."
     )
 
     space_heading = (
@@ -298,95 +240,85 @@ def build_pso_batch_prompt(
         f"   - The network concludes with `BatchNorm2d(64) -> ReLU -> GlobalAvgPool({s3_res}x{s3_res} -> 1x1) -> Linear(64, {linear_out})`."
     )
 
-    section_3_cot = (
-        "## 3. Chain-of-Thought Workflow\n"
-        f"Current search progress: Iteration `{iteration}/{max_iters}`. For **every particle** in the mini-batch below, "
-        "reason systematically through the following four steps:\n"
-        "1. **Inertia Review**: When available, inspect the cell structural differences and performance gap "
-        "between the particle's current encoding and its previous iteration's encoding to analyze the improvement "
-        "rationale and direction for this particle. When `[Inertia]` reports an `LLM-Proposed Duplicate Encoding (Forbidden)` "
-        "and a `Randomly Mutated Current Encoding`, disentangle the intended edit (`previous -> llm_duplicate`) from the "
-        "random perturbation (`llm_duplicate -> current`), and never revert to `llm_duplicate`.\n"
-        "2. **Cognitive Reflection (`pbest` Comparison & `k - 1` Partial-Adoption Rule)**: Inspect the cell structural "
-        "differences and performance gap between the particle's current encoding and its personal historical best `pbest` "
-        "to analyze which modifications have been beneficial and which have been harmful during this particle's search process. "
-        "If `Current Encoding` differs from `pbest` on `k >= 1` edges, adopt **at most `k - 1`** of `pbest`'s differing "
-        "operators (keeping at least 1 differing edge distinct from `pbest`), OR if adopting all `k` differing operators, "
-        "simultaneously change at least 1 of the remaining `6 - k` shared edges.\n"
-        "3. **Social Learning (`gbest` Comparison, `k - 1` Partial-Adoption Rule & 1-Hop Tabu Avoidance)**: Inspect the cell "
-        "structural differences and performance gap between the particle's current encoding and the global historical best `gbest` "
-        "to analyze which network structures are beneficial across the global search space, and check `Explored 1-Hop Neighborhood "
-        "Tabu Around gbest`. If `Current Encoding` differs from `gbest` on `k >= 1` edges, adopt **at most `k - 1`** of `gbest`'s "
-        "differing operators (leaving at least 1 differing edge with a non-`gbest` operator), OR if adopting all `k` differing "
-        "operators, simultaneously change at least 1 of the remaining `6 - k` shared edges—and whenever differing from `gbest` "
-        "on exactly 1 edge, choose an `unexplored 1-hop` operator rather than any `tabu` operator.\n"
-        "4. **Final Decision, Pre-Commit Edge Draft & Novelty Witness Synthesis**: First write a complete, untruncated modification "
-        "log (`reason`) explicitly stating which edges will change operator types (`Edge (i->j): old_op -> new_op`) and why; "
-        "next, write all 6 target edge operators explicitly in `draft_edges`; then verify in `novelty_witness` at least one "
-        "concrete witness edge `(i->j)` where `my_op != ref_op` against every forbidden reference (adjusting an edge immediately "
-        "if all 6 edges match any forbidden reference or hit a `gbest` 1-hop tabu operator); and finally emit the refined 6-edge "
-        "`new_encoding` after verifying syntactic validity and Node `0 -> 3` connectivity."
+    strategies = ["inertia"]
+    instructions = [
+        "## 3. Search Strategy Selection",
+        f"Current search progress: Iteration `{iteration}/{max_iters}`. Choose exactly one strategy per particle.",
+        "inertia: Continue or refine this particle's macro direction. For example, increase the number "
+        "of 3x3 convolutions near the input while keeping shortcuts near the output. When there is no "
+        "history, establish a direction. Use actual progress and distinguish a random mutation from the intended edit.",
+    ]
+    if after_restore:
+        instructions.append(
+            "Follow-up after exact pbest restoration. Current is the restored pbest. Make one fresh search "
+            "move. Cognitive is disabled. Do not restore again."
+        )
+    else:
+        strategies.append("cognitive")
+        instructions.append(
+            "cognitive: Choose only if the direction looks wrong. Explain "
+            "what went wrong. Adopt at least one differing operator from pbest and improve the remaining "
+            "structure, OR restore pbest exactly by returning its complete encoding. Only this exact "
+            "restoration is exempt from novelty checks. It triggers one extra search from pbest."
+        )
+    if social_tools:
+        strategies.append("social")
+        instructions.extend([
+            "social: Use native tool calls. Call `query_social` for this particle ID. Choose how many high "
+            "and low validation examples to read and in what order. You may read more in later calls. "
+            "Read at least one sample per available group and explain which patterns to adopt or avoid "
+            "in current. If no samples are returned, select another strategy. Optionally inspect `get_gbest` "
+            "and its forbidden one-edge moves. Never copy an example.",
+            "For every search strategy, use `check_encodings` on drafts and revise blocked cells. "
+            "You can issue parallel calls for different particle IDs. Only the final answer must be JSON.",
+        ])
+    instructions.append(
+        "Use gbest metrics as a reference. Trust measured validation accuracy when proxy rankings disagree. "
+        "Unqueried scores are unknown. State the reusable macro direction for the next move separately "
+        "from the reason for the current edit."
     )
-
+    section_3_strategy = "\n".join(instructions)
     section_4_format = (
         "## 4. Output Format Constraints\n"
-        "Output strictly a single valid JSON object (with no extra prose outside the JSON) adhering to this exact schema:\n"
-        "```json\n"
-        "{\n"
-        '  "particles": [\n'
-        "    {\n"
-        '      "particle_id": 0,\n'
-        '      "reason": "Explicitly list every modified edge (e.g., Edge (0->3): avg_pool_3x3 -> skip_connect; Edge (1->2): none -> nor_conv_3x3) and provide a complete, untruncated technical explanation of why these changes were chosen by referencing Inertia, Cognitive (pbest), and Social (gbest) evidence.",\n'
-        '      "draft_edges": {\n'
-        '        "0->1": "op_0_1",\n'
-        '        "0->2": "op_0_2",\n'
-        '        "1->2": "op_1_2",\n'
-        '        "0->3": "op_0_3",\n'
-        '        "1->3": "op_1_3",\n'
-        '        "2->3": "op_2_3"\n'
-        "      },\n"
-        '      "novelty_witness": "vs current: (i->j) my_op!=curr_op; vs previous: (i->j) my_op!=prev_op; vs llm_duplicate: (i->j) my_op!=dup_op (if present); vs pbest: (i->j) my_op!=pbest_op; vs gbest: (i->j) my_op!=gbest_op (and not in gbest 1-hop tabu); vs earlier batch peer(s): (i->j) my_op!=peer_op",\n'
-        '      "new_encoding": "|op_0_1~0|+|op_0_2~0|op_1_2~1|+|op_0_3~0|op_1_3~1|op_2_3~2|"\n'
-        "    }\n"
-        "  ]\n"
-        "}\n"
-        "```\n"
-        "Hard Constraints:\n"
-        "- The `particles` array length must match the input mini-batch size exactly, with matching `particle_id` values;\n"
-        "- Keep the exact field order `particle_id` -> `reason` -> `draft_edges` -> `novelty_witness` -> `new_encoding` for every particle so all 6 edge operators are explicitly materialized and audited for edge-level inequality before committing to `new_encoding`;\n"
-        "- `draft_edges` must list all 6 canonical edges (`0->1`, `0->2`, `1->2`, `0->3`, `1->3`, `2->3`), and `new_encoding` must strictly follow `|...~0|+|...~0|...~1|+|...~0|...~1|...~2|` using only the 5 legal operators: "
-        "`none`, `skip_connect`, `nor_conv_1x1`, `nor_conv_3x3`, `avg_pool_3x3`;\n"
-        "- **`k - 1` Quantitative Partial-Adoption Rule**: When `Current Encoding` differs from `gbest` on `k >= 1` edges, adopt at most `k - 1` of `gbest`'s differing operators (or if adopting all `k` differing operators, simultaneously change at least 1 of the remaining `6 - k` shared edges). Apply the exact same `k - 1` rule relative to `pbest`;\n"
-        "- **Witness Audit (`novelty_witness`)**: Compare `draft_edges` against every forbidden reference and state at least one concrete witness edge `(i->j)` with `my_op != ref_op` for each; if `draft_edges` matches all 6 edges of any forbidden reference or lands on a `tabu` 1-hop neighbor of `gbest`, modify at least 1 edge before writing `new_encoding`;\n"
-        "- Every `new_encoding` must be strictly novel: it must NOT duplicate the particle's `Current Encoding`, "
-        "`Previous Original Encoding` (when present), `LLM-Proposed Duplicate Encoding` (when present), `pbest Encoding` (`pbest`), "
-        "`gbest Encoding` (`gbest`), or any tabu single-edge neighbor listed under `Explored 1-Hop Neighborhood Tabu Around gbest` "
-        "(since these encodings have already been evaluated), and all particles in the same mini-batch must output "
-        "mutually distinct `new_encoding` strings;\n"
-        "- Apply meaningful architectural improvements for each particle, and write "
-        "a thorough, untruncated `reason` without omissions or abbreviations."
+        f"Allowed strategies: {', '.join(strategies)}.\n"
+        "Return one JSON object. Replace the placeholders with your choices for each particle. "
+        "Provide exactly one entry per input particle, in this field order:\n"
+        '```json\n{"particles": [{\n'
+        '  "particle_id": 0,\n'
+        '  "strategy": "<one allowed strategy>",\n'
+        '  "direction": "One concise structural goal for this particle, e.g. favor 3x3 input filters and output shortcuts.",\n'
+        '  "reason": "Why this strategy and which operators change on which edges.",\n'
+        '  "draft_edges": {"0->1":"op_0_1","0->2":"op_0_2","1->2":"op_1_2","0->3":"op_0_3","1->3":"op_1_3","2->3":"op_2_3"},\n'
+        '  "novelty_witness": "Give one differing edge per known reference for a search move.",\n'
+        '  "new_encoding": "|op_0_1~0|+|op_0_2~0|op_1_2~1|+|op_0_3~0|op_1_3~1|op_2_3~2|"\n'
+        '}]}\n```\n'
+        "Use six legal operators and keep an active path from input to output. Every search move must "
+        "differ from current, previous, any LLM-Proposed Duplicate Encoding, pbest, gbest, retrieved cells, "
+        "other drafts and previously validated cells. Avoid tabu moves."
     )
 
     particle_blocks: List[str] = []
     for p in batch_particles:
         edge_desc = NASBench201Space.describe_edges(p.current.arch_str)
-        p_tabu: Sequence[ArchSnapshot] = (
-            gbest_1hop_tabu_by_particle.get(p.particle_id, gbest_1hop_tabu or ())
-            if gbest_1hop_tabu_by_particle is not None
-            else (gbest_1hop_tabu or ())
-        )
+        feedback = _format_inertia_block(p.inertia, proxy_name=proxy_name)
+        if p.inertia is None and (iteration > 1 or after_restore):
+            feedback = "  None (direction reset)."
         block = (
             f"### Particle ID: {p.particle_id}\n"
             f"- **Current Encoding**: `{p.current.arch_str}`\n"
             f"  - Edge Operators Breakdown: `{edge_desc}`\n"
             f"  - Current Proxy Performance ({proxy_name}): {format_proxy_score(p.current.proxy_score)}\n"
             f"  - Current True Performance (Validation Accuracy): {format_optional_acc(p.current.true_val_acc)}\n"
-            f"- **[Inertia] (Comparison Between Current Encoding and Previous Original Encoding)**:\n"
-            f"{_format_inertia_block(p.inertia, proxy_name=proxy_name)}\n"
+            f"- **[Inertia] (Macro direction)**:\n"
+            f"{_macro_direction(p)}\n"
+            f"- **Previous move feedback**:\n"
+            f"{feedback}\n"
             f"- **[Cognitive] (Comparison Between Current Encoding and Personal Best `pbest`)**:\n"
             f"{_format_cognitive_block(p, proxy_name=proxy_name)}\n"
-            f"- **[Social] (Comparison Between Current Encoding and Global Best `gbest`)**:\n"
-            f"{_format_social_block(p, gbest=gbest, proxy_name=proxy_name, gbest_1hop_tabu=p_tabu)}"
+            f"- **[Social] (Validated global best metrics)**:\n"
+            f"  - gbest validation accuracy = {format_optional_acc(gbest.true_val_acc)}\n"
+            f"  - gbest {proxy_name} = {format_proxy_score(gbest.proxy_score)} "
+            f"(current - gbest = {p.current.proxy_score - gbest.proxy_score:+.6f})"
         )
         particle_blocks.append(block)
 
@@ -400,17 +332,14 @@ def build_pso_batch_prompt(
     section_6_task = (
         "## 6. Task\n"
         f"For all {len(batch_particles)} particle(s) in the mini-batch above (`particle_id` list: `{expected_ids}`), "
-        "follow **Section 3 (Chain-of-Thought Workflow)** and **Section 4 (Output Format Constraints)**. "
-        "Synthesize each particle's **[Inertia]**, **[Cognitive]**, and **[Social]** information to write a complete, "
-        "untruncated modification log (`reason`), explicit 6-edge `draft_edges`, verified `novelty_witness`, "
-        "and refined `new_encoding`."
+        "select one allowed `strategy` each and return the proposals following Section 4."
     )
 
     return "\n\n".join(
         [
             section_1_role,
             section_2_space,
-            section_3_cot,
+            section_3_strategy,
             section_4_format,
             section_5_batch,
             section_6_task,
@@ -519,6 +448,8 @@ def _recover_arch_from_draft_edges(
 def parse_llm_batch_proposals(
     raw_text: str,
     batch_particles: Sequence[Particle],
+    *,
+    require_reason: bool = False,
 ) -> Dict[int, ParticleProposal]:
     """Parse and validate LLM output into `{particle_id: ParticleProposal}` for the batch.
 
@@ -554,6 +485,17 @@ def parse_llm_batch_proposals(
         else:
             pid = int(pid)
 
+        if pid not in by_id:
+            # A targeted rewrite may echo reserved peers. Never apply those edits.
+            continue
+        if pid in proposals:
+            raise ValueError(f"Unexpected or repeated particle_id={pid}")
+        strategy = entry.get("strategy")
+        if strategy not in ("inertia", "cognitive", "social"):
+            raise ValueError(f"Particle {pid} must select one strategy: inertia, cognitive, or social")
+        direction = entry.get("direction")
+        if not isinstance(direction, str) or not direction.strip():
+            raise ValueError(f"Particle {pid} must provide a macro direction")
         raw_enc = str(entry.get("new_encoding") or entry.get("encoding") or "").strip()
         try:
             norm_arch = normalize_arch_str(raw_enc)
@@ -573,6 +515,16 @@ def parse_llm_batch_proposals(
                 )
             norm_arch = recovered
 
+        if strategy == "cognitive":
+            particle = by_id[pid]
+            current = arch_str_to_ops(particle.current.arch_str)
+            best = arch_str_to_ops(particle.pbest.arch_str)
+            proposed = arch_str_to_ops(norm_arch)
+            if proposed != best and not any(
+                c != b and n == b for c, b, n in zip(current, best, proposed)
+            ):
+                raise ValueError(f"Cognitive move for particle {pid} must restore at least one differing pbest edge")
+
         reason_parts: List[str] = []
         changed_edges = entry.get("changed_edges")
         if isinstance(changed_edges, list) and changed_edges:
@@ -586,6 +538,8 @@ def parse_llm_batch_proposals(
             or entry.get("improvement_log")
             or ""
         ).strip()
+        if require_reason and not main_reason:
+            raise ValueError(f"Particle {pid} must explain the evidence for its proposal")
         if main_reason:
             reason_parts.append(main_reason)
 
@@ -594,6 +548,8 @@ def parse_llm_batch_proposals(
             particle_id=pid,
             new_arch=norm_arch,
             reason=full_reason,
+            strategy=strategy,
+            direction=direction.strip(),
         )
 
     missing = [pid for pid in expected_ids if pid not in proposals]

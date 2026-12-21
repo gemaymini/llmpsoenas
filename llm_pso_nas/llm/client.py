@@ -1,10 +1,4 @@
-"""OpenAI-compatible & DeepSeek V4 LLM client with thinking/reasoning mode support.
-
-Configured by default for:
-    model = "deepseek-v4.1-flash"
-    api_base = "https://token0001.com/v1"
-    reasoning_effort = "low"
-"""
+"""OpenAI-compatible and DeepSeek clients with native tool calls and an offline simulator."""
 
 from __future__ import annotations
 
@@ -16,7 +10,6 @@ import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from ..config import LLMConfig
@@ -30,6 +23,7 @@ from ..search_space.nasbench201 import (
     normalize_arch_str,
     ops_to_arch_str,
 )
+from .tool_calling import LLMResponse, ToolSession
 
 logger = logging.getLogger("llm_pso_nas")
 
@@ -86,21 +80,13 @@ def strip_inline_think_tags(text: str) -> tuple[str, Optional[str]]:
     return cleaned, "\n".join(matches)
 
 
-@dataclass
-class LLMResponse:
-    """Normalized response returned by an LLM call."""
-
-    content: str
-    reasoning_content: Optional[str] = None
-    raw_usage: Dict[str, Any] = field(default_factory=dict)
-    latency_sec: float = 0.0
-
-
 class BaseLLMClient(ABC):
     """Abstract interface for querying an LLM during PSO batch optimization."""
 
     @abstractmethod
-    def generate(self, user_prompt: str, system_prompt: Optional[str] = None) -> LLMResponse:
+    def generate(
+        self, user_prompt: str, system_prompt: Optional[str] = None, *, tools: Optional[ToolSession] = None
+    ) -> LLMResponse:
         """Send prompt and return normalized `LLMResponse`."""
 
 
@@ -171,12 +157,23 @@ class OpenAILLMClient(BaseLLMClient):
             return None
         return effort
 
-    def generate(self, user_prompt: str, system_prompt: Optional[str] = None) -> LLMResponse:
-        messages: List[Dict[str, str]] = []
+    def generate(
+        self, user_prompt: str, system_prompt: Optional[str] = None, *, tools: Optional[ToolSession] = None
+    ) -> LLMResponse:
+        if tools is not None:
+            deepseek = is_deepseek_model(self.cfg.model)
+            return tools.run(
+                user_prompt, system_prompt, self._request_turn,
+                responses=self.cfg.api_mode == "responses" and not deepseek,
+                deepseek=deepseek,
+            )
+        messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_prompt})
+        return self._request_turn(messages, {})
 
+    def _request_turn(self, messages: List[Dict[str, Any]], options: dict) -> LLMResponse:
         last_err: Optional[Exception] = None
         attempts_made = 0
         for attempt in range(1, self.cfg.max_retries + 1):
@@ -184,9 +181,9 @@ class OpenAILLMClient(BaseLLMClient):
             t0 = time.monotonic()
             try:
                 if self._sdk_client is not None:
-                    resp = self._call_via_sdk(messages)
+                    resp = self._call_via_sdk(messages, options)
                 else:
-                    resp = self._call_via_urllib(messages)
+                    resp = self._call_via_urllib(messages, options)
                 resp.latency_sec = time.monotonic() - t0
                 return resp
             except Exception as exc:  # noqa: BLE001
@@ -217,7 +214,7 @@ class OpenAILLMClient(BaseLLMClient):
             f"after {attempts_made} attempt(s): {last_err}{hint}"
         ) from last_err
 
-    def _call_via_sdk(self, messages: List[Dict[str, str]]) -> LLMResponse:
+    def _call_via_sdk(self, messages: List[Dict[str, Any]], options: dict) -> LLMResponse:
         assert self._sdk_client is not None
         use_deepseek = is_deepseek_model(self.cfg.model)
         api_mode = self.cfg.api_mode
@@ -232,6 +229,7 @@ class OpenAILLMClient(BaseLLMClient):
             kwargs: Dict[str, Any] = {
                 "model": self.cfg.model,
                 "input": messages,
+                **options,
             }
             oa_effort = self._effective_reasoning_effort_openai()
             if oa_effort:
@@ -242,14 +240,11 @@ class OpenAILLMClient(BaseLLMClient):
                 kwargs["max_output_tokens"] = self.cfg.max_completion_tokens
 
             raw = self._sdk_client.responses.create(**kwargs)
-            text = getattr(raw, "output_text", "") or ""
-            cleaned, inline_think = strip_inline_think_tags(text)
-            usage = raw.usage.model_dump() if getattr(raw, "usage", None) is not None else {}
-            return LLMResponse(
-                content=cleaned,
-                reasoning_content=inline_think,
-                raw_usage=usage,
-            )
+            return self._parse_responses({
+                "output_text": getattr(raw, "output_text", ""),
+                "output": [item.model_dump(exclude_none=True) for item in getattr(raw, "output", [])],
+                "usage": raw.usage.model_dump() if getattr(raw, "usage", None) else {},
+            })
 
         # DeepSeek Chat Completions path (`deepseek-v4.1-flash`, `deepseek-v4-pro`, `deepseek-reasoner`, etc.)
         if use_deepseek:
@@ -264,6 +259,7 @@ class OpenAILLMClient(BaseLLMClient):
                 ds_kwargs: Dict[str, Any] = {
                     "model": self.cfg.model,
                     "messages": messages,
+                    **options,
                 }
                 if self.cfg.temperature is not None:
                     ds_kwargs["temperature"] = self.cfg.temperature
@@ -286,6 +282,7 @@ class OpenAILLMClient(BaseLLMClient):
             kwargs = {
                 "model": self.cfg.model,
                 "messages": messages,
+                **options,
             }
             if self.cfg.temperature is not None:
                 kwargs["temperature"] = self.cfg.temperature
@@ -308,28 +305,21 @@ class OpenAILLMClient(BaseLLMClient):
 
         choice = raw.choices[0]
         msg = choice.message
-        raw_text = msg.content or ""
-        cleaned, inline_think = strip_inline_think_tags(raw_text)
-        reasoning = (
-            getattr(msg, "reasoning_content", None)
-            or getattr(msg, "reasoning", None)
-            or inline_think
-        )
-        if reasoning is not None and not isinstance(reasoning, str):
-            reasoning = json.dumps(reasoning, ensure_ascii=False)
-        if not cleaned.strip() and getattr(choice, "finish_reason", None) == "length":
-            raise RuntimeError(
-                "Model returned empty content (finish_reason='length'); reasoning tokens "
-                "exhausted max_tokens. Pass a larger `--max-tokens` or `--no-thinking`."
-            )
-        usage = raw.usage.model_dump() if getattr(raw, "usage", None) is not None else {}
-        return LLMResponse(
-            content=cleaned,
-            reasoning_content=reasoning,
-            raw_usage=usage,
-        )
+        message = {
+            "content": msg.content,
+            "tool_calls": [
+                {"id": c.id, "function": {"name": c.function.name, "arguments": c.function.arguments}}
+                for c in getattr(msg, "tool_calls", None) or []
+            ],
+        }
+        if getattr(msg, "reasoning_content", None) is not None:
+            message["reasoning_content"] = msg.reasoning_content
+        elif getattr(msg, "reasoning", None) is not None:
+            message["reasoning"] = msg.reasoning
+        usage = raw.usage.model_dump() if getattr(raw, "usage", None) else {}
+        return self._parse_chat(message, getattr(choice, "finish_reason", None), usage)
 
-    def _call_via_urllib(self, messages: List[Dict[str, str]]) -> LLMResponse:
+    def _call_via_urllib(self, messages: List[Dict[str, Any]], options: dict) -> LLMResponse:
         base = self.cfg.api_base.rstrip("/")
         use_deepseek = is_deepseek_model(self.cfg.model)
         api_mode = self.cfg.api_mode
@@ -342,7 +332,7 @@ class OpenAILLMClient(BaseLLMClient):
 
         if api_mode == "responses":
             url = f"{base}/responses"
-            payload: Dict[str, Any] = {"model": self.cfg.model, "input": messages}
+            payload: Dict[str, Any] = {"model": self.cfg.model, "input": messages, **options}
             oa_effort = self._effective_reasoning_effort_openai()
             if oa_effort:
                 payload["reasoning"] = {"effort": oa_effort}
@@ -351,18 +341,7 @@ class OpenAILLMClient(BaseLLMClient):
             if self.cfg.temperature is not None:
                 payload["temperature"] = self.cfg.temperature
             data = self._post_urllib_json(url, payload)
-            raw_text = data.get("output_text", "")
-            if not raw_text:
-                for item in data.get("output", []):
-                    for c in item.get("content", []):
-                        if c.get("type") in ("output_text", "text"):
-                            raw_text += c.get("text", "")
-            cleaned, inline_think = strip_inline_think_tags(raw_text)
-            return LLMResponse(
-                content=cleaned,
-                reasoning_content=inline_think,
-                raw_usage=data.get("usage", {}),
-            )
+            return self._parse_responses(data)
 
         url = f"{base}/chat/completions"
         if use_deepseek:
@@ -374,7 +353,7 @@ class OpenAILLMClient(BaseLLMClient):
                 else _DEEPSEEK_DEFAULT_MAX_TOKENS
             ]
             while True:
-                payload = {"model": self.cfg.model, "messages": messages}
+                payload = {"model": self.cfg.model, "messages": messages, **options}
                 if self.cfg.temperature is not None:
                     payload["temperature"] = self.cfg.temperature
                 if max_tokens_box[0] is not None:
@@ -390,7 +369,7 @@ class OpenAILLMClient(BaseLLMClient):
                         continue
                     raise
         else:
-            payload = {"model": self.cfg.model, "messages": messages}
+            payload = {"model": self.cfg.model, "messages": messages, **options}
             oa_effort = self._effective_reasoning_effort_openai()
             if oa_effort:
                 payload["reasoning_effort"] = oa_effort
@@ -401,24 +380,43 @@ class OpenAILLMClient(BaseLLMClient):
             data = self._post_urllib_json(url, payload)
 
         choice = data["choices"][0]
-        choice_msg = choice["message"]
-        raw_text = choice_msg.get("content") or ""
+        return self._parse_chat(choice["message"], choice.get("finish_reason"), data.get("usage") or {})
+
+    @staticmethod
+    def _parse_responses(data: dict) -> LLMResponse:
+        items = data.get("output") or []
+        raw_text = data.get("output_text") or "".join(
+            part.get("text", "") for item in items for part in item.get("content") or []
+            if part.get("type") in ("output_text", "text")
+        )
         cleaned, inline_think = strip_inline_think_tags(raw_text)
-        reasoning = (
-            choice_msg.get("reasoning_content")
-            or choice_msg.get("reasoning")
-            or inline_think
-        )
-        if not cleaned.strip() and choice.get("finish_reason") == "length":
-            raise RuntimeError(
-                "Model returned empty content (finish_reason='length'); reasoning tokens "
-                "exhausted max_tokens. Pass a larger `--max-tokens` or `--no-thinking`."
-            )
+        calls = [
+            {"id": item["call_id"], "type": "function",
+             "function": {"name": item["name"], "arguments": item["arguments"]}}
+            for item in items if item.get("type") == "function_call"
+        ]
         return LLMResponse(
-            content=cleaned,
-            reasoning_content=reasoning,
-            raw_usage=data.get("usage", {}),
+            content=cleaned, reasoning_content=inline_think, raw_usage=data.get("usage") or {},
+            tool_calls=calls, output_items=items,
         )
+
+    @staticmethod
+    def _parse_chat(msg: dict, finish_reason: Optional[str], usage: dict) -> LLMResponse:
+        cleaned, inline_think = strip_inline_think_tags(msg.get("content") or "")
+        reasoning = msg.get("reasoning_content", msg.get("reasoning") or inline_think)
+        if reasoning is not None and not isinstance(reasoning, str):
+            reasoning = json.dumps(reasoning, ensure_ascii=False)
+        if finish_reason == "length" and (not cleaned or msg.get("tool_calls")):
+            raise RuntimeError(
+                "Model returned incomplete content (finish_reason='length'). "
+                "Pass a larger `--max-tokens` or `--no-thinking`."
+            )
+        calls = [
+            {"id": c["id"], "type": "function",
+             "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}}
+            for c in msg.get("tool_calls") or []
+        ]
+        return LLMResponse(content=cleaned, reasoning_content=reasoning, raw_usage=usage, tool_calls=calls)
 
     def _post_urllib_json(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         req = urllib.request.Request(
@@ -442,20 +440,14 @@ class OpenAILLMClient(BaseLLMClient):
 class MockLLMClient(BaseLLMClient):
     """Heuristic PSO-emulating mock LLM for offline end-to-end testing without API tokens.
 
-    Extracts each particle's `particle_id`, current encoding, optional previous/duplicate
-    inertia encodings, `pbest`, `gbest`, and `gbest` 1-hop tabu operators directly from
-    the prompt, applies `k - 1` partial operator recombination plus novelty-witness auditing,
-    and emits valid JSON adhering to `particle_id -> reason -> draft_edges -> novelty_witness -> new_encoding`.
+    Reads the current, inertia and best positions from the batch and uses native
+    tool messages for validated examples and candidate checks.
     """
 
     _PARTICLE_BLOCK_RE = re.compile(
         r"### Particle ID:\s*(\d+)\s*\n(.*?)(?=\n### Particle ID:|\n## 6\. Task|\Z)",
         flags=re.DOTALL,
     )
-    _TABU_EDGE_RE = re.compile(
-        r"-\s*Edge\s*\((\d->\d)\)\s*\[gbest=`[^`]+`\]:\s*tabu\s*(.*?)\s*\|\s*unexplored",
-    )
-    _BACKTICK_OP_RE = re.compile(r"`([a-z0-9_]+)`")
 
     def __init__(self, seed: int = 42) -> None:
         self.rng = random.Random(seed)
@@ -465,23 +457,6 @@ class MockLLMClient(BaseLLMClient):
         m = re.search(pattern, text)
         return normalize_arch_str(m.group(1).strip()) if m else None
 
-    @classmethod
-    def _extract_gbest_1hop_tabu_archs(cls, block_text: str, gbest_arch: str) -> set[str]:
-        tabu_archs: set[str] = set()
-        gbest_ops = list(arch_str_to_ops(gbest_arch))
-        edge_to_idx = {name: idx for idx, name in enumerate(EDGE_NAMES)}
-        for m in cls._TABU_EDGE_RE.finditer(block_text):
-            edge_name, tabu_part = m.group(1), m.group(2)
-            edge_idx = edge_to_idx.get(edge_name)
-            if edge_idx is None:
-                continue
-            for op in cls._BACKTICK_OP_RE.findall(tabu_part):
-                if op in NAS_BENCH_201_OPS and op != gbest_ops[edge_idx]:
-                    cand_ops = list(gbest_ops)
-                    cand_ops[edge_idx] = op
-                    tabu_archs.add(ops_to_arch_str(cand_ops))
-        return tabu_archs
-
     @staticmethod
     def _witness_clause(label: str, new_arch: str, ref_arch: str) -> str:
         diffs = diff_architectures(new_arch, ref_arch)
@@ -490,8 +465,146 @@ class MockLLMClient(BaseLLMClient):
         d = diffs[0]
         return f"vs {label}: ({d.edge_name}) {d.op_a}!={d.op_b}"
 
-    def generate(self, user_prompt: str, system_prompt: Optional[str] = None) -> LLMResponse:
+    def generate(
+        self, user_prompt: str, system_prompt: Optional[str] = None, *, tools: Optional[ToolSession] = None
+    ) -> LLMResponse:
+        if tools is None:
+            return self._propose(user_prompt, {}, {}, None)
+        return tools.run(user_prompt, system_prompt, self._mock_turn)
+
+    @staticmethod
+    def _strategy(prompt: str, pid: int, block: str) -> str:
+        """Deterministic offline policy. The real model makes its own choice."""
+        progress = re.search(r"Iteration `(\d+)/", prompt)
+        iteration = int(progress[1]) if progress else 1
+        validation = re.search(r"Comparison: pbest = ([\d.]+)%, current = ([\d.]+)%", block)
+        if validation and float(validation[1]) > float(validation[2]) and "cognitive:" in prompt:
+            return "cognitive"
+        if "social:" in prompt and (pid + iteration) % 2:
+            return "social"
+        return "inertia"
+
+    def _mock_turn(self, messages: List[dict], options: dict) -> LLMResponse:
+        """Exercise the same call IDs, history and read-only tools as a chat model."""
+        prompt = next(m["content"] for m in messages if m["role"] == "user")
+        ids = [int(m[1]) for m in self._PARTICLE_BLOCK_RE.finditer(prompt)]
+        calls = []
+
+        def request(name: str, **args: Any) -> None:
+            calls.append({
+                "id": f"mock_{len(messages)}_{len(calls)}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            })
+
+        results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in options["tools"]}
+        if "query_distribution" in schemas:
+            return self._relocation_turn(schemas, results, request, calls)
+        if not results and options["tool_choice"] == "auto":
+            schema = schemas["query_social"]
+            count = min(2, schema["properties"]["high_count"]["maximum"])
+            for match in self._PARTICLE_BLOCK_RE.finditer(prompt):
+                pid = int(match[1])
+                if self._strategy(prompt, pid, match[2]) != "social":
+                    continue
+                request("query_social", particle_id=pid, high_count=count, low_count=count, order="nearest")
+                request("get_gbest", particle_id=pid)
+            if calls:
+                return LLMResponse(content="", tool_calls=calls)
+
+        examples: dict[int, dict] = {}
+        blocked = {pid: set() for pid in ids}
+        gbest = next((r["gbest_encoding"] for r in results if "gbest_encoding" in r), None)
+        for result in results:
+            pid = result.get("particle_id")
+            if pid not in blocked:
+                continue
+            if "high" in result:
+                examples[pid] = result
+            for item in result.get("tabu", []):
+                ops = list(arch_str_to_ops(result["gbest_encoding"]))
+                ops[EDGE_NAMES.index(item["edge"])] = item["op"]
+                blocked[pid].add(ops_to_arch_str(ops))
+            blocked[pid].update(item["encoding"] for item in result.get("checks", []) if item["blocked"])
+
+        # Keep the draft across tool turns, revising it only if a check failed.
+        prior = next((m for m in reversed(messages) if m["role"] == "assistant"), None)
+        if prior and prior.get("content") and messages[-1]["role"] == "tool":
+            checked = [r for r in results if "checks" in r][-len(ids):]
+            if checked and not any(c["blocked"] for r in checked for c in r["checks"]):
+                return LLMResponse(content=prior["content"])
+
+        draft = self._propose(prompt, examples, blocked, gbest)
+        if options["tool_choice"] == "auto":
+            for item in json.loads(draft.content)["particles"]:
+                if item["novelty_witness"] == "restore pbest":
+                    continue
+                request("check_encodings", particle_id=item["particle_id"], encodings=[item["new_encoding"]])
+            draft.tool_calls = calls
+        return draft
+
+    @staticmethod
+    def _relocation_turn(schemas: dict, results: list, request, calls: list) -> LLMResponse:
+        """Offline policy using only the same native tool observations as the real model."""
+        props = schemas["query_social"]["properties"]
+        pid = props["particle_id"]["enum"][0]
+        if not results:
+            n = min(2, props["high_count"]["maximum"])
+            request("query_distribution", particle_id=pid)
+            request("query_social", particle_id=pid, high_count=n, low_count=n, order="performance")
+            return LLMResponse(content="", tool_calls=calls)
+
+        distribution = next(r for r in results if "edge_statistics" in r)
+        stats = distribution["edge_statistics"]
+        # Test an underrepresented input filter or residual shortcut, and compare
+        # with unconstrained candidates from other unexplored regions.
+        candidates = [c for r in results for c in r.get("candidates", [])]
+        if not candidates:
+            motifs = [("0->1", "nor_conv_3x3"), ("0->2", "nor_conv_3x3"), ("0->3", "skip_connect")]
+            edge, op = min(motifs, key=lambda m: (stats[m[0]][m[1]]["swarm"], -stats[m[0]][m[1]]["lift_pp"]))
+            request("find_unexplored", particle_id=pid, edge=edge, operator=op, count=3)
+            request("find_unexplored", particle_id=pid, edge=edge, operator="any", count=3)
+            return LLMResponse(content="", tool_calls=calls)
+        checks = [c for r in results for c in r.get("checks", [])]
+        if not checks:
+            drafts = list(dict.fromkeys(c["encoding"] for c in candidates))
+            request("check_encodings", particle_id=pid, encodings=drafts)
+            return LLMResponse(content="", tool_calls=calls)
+
+        allowed = {c["encoding"] for c in checks if not c["blocked"]}
+        samples = next(r for r in results if "high" in r)
+        high = [arch_str_to_ops(r["encoding"]) for r in samples["high"]]
+        low = [arch_str_to_ops(r["encoding"]) for r in samples["low"]]
+
+        def rank(row: dict) -> tuple:
+            ops = arch_str_to_ops(row["encoding"])
+            prior = int("nor_conv_3x3" in ops[:2]) + int(ops[3] == "skip_connect")
+            occupancy = sum(stats[e][op]["swarm"] for e, op in zip(EDGE_NAMES, ops))
+
+            def overlap(group):
+                return sum(a == b for ref in group for a, b in zip(ops, ref)) / max(1, len(group))
+
+            return (prior, overlap(high) - overlap(low), row["mean_edge_lift_pp"], -occupancy)
+
+        chosen = max((c for c in candidates if c["encoding"] in allowed), key=rank)
+        ops = arch_str_to_ops(chosen["encoding"])
+        direction = "Explore spatial filters and complementary residual paths in a new region."
+        reason = (
+            f"Among {distribution['unexplored_centers']} empty centers, compare {len(high)} high "
+            f"and {len(low)} low samples. This cell has {rank(chosen)[0]} of two preferred motifs "
+            f"(input 3x3 filter, direct skip) and mean edge lift {chosen['mean_edge_lift_pp']} pp. "
+            f"The direct operator {ops[3]} occurs in {stats['0->3'][ops[3]]['swarm']} current cells."
+        )
+        return LLMResponse(content=json.dumps({"particles": [{
+            "particle_id": pid, "strategy": "social", "direction": direction,
+            "reason": reason, "new_encoding": chosen["encoding"],
+        }]}))
+
+    def _propose(
+        self, user_prompt: str, samples: dict, blocked: dict, gbest_arch: Optional[str]
+    ) -> LLMResponse:
         proposals = []
+        retrieved_gbest = gbest_arch
         batch_chosen: List[tuple[int, str]] = []
 
         for match in self._PARTICLE_BLOCK_RE.finditer(user_prompt):
@@ -499,46 +612,64 @@ class MockLLMClient(BaseLLMClient):
             block_txt = match.group(2)
             curr_arch = self._extract_arch(r"Current Encoding\*\*:\s*`([^`]+)`", block_txt)
             pbest_arch = self._extract_arch(r"pbest Encoding:\s*`([^`]+)`", block_txt)
-            gbest_arch = self._extract_arch(r"gbest Encoding:\s*`([^`]+)`", block_txt)
-            if curr_arch is None or pbest_arch is None or gbest_arch is None:
+            if curr_arch is None or pbest_arch is None:
                 continue
 
             prev_arch = self._extract_arch(r"Previous Original Encoding:\s*`([^`]+)`", block_txt)
             dup_arch = self._extract_arch(
                 r"LLM-Proposed Duplicate Encoding \(Forbidden\):\s*`([^`]+)`", block_txt
             )
-            tabu_1hop = self._extract_gbest_1hop_tabu_archs(block_txt, gbest_arch)
 
             curr_ops = list(arch_str_to_ops(curr_arch))
             pbest_ops = arch_str_to_ops(pbest_arch)
-            gbest_ops = arch_str_to_ops(gbest_arch)
 
             new_ops = list(curr_ops)
             reasons: list[str] = []
 
-            # Cognitive pull under k - 1 partial-adoption rule (adopt 1 differing edge only when k >= 2)
-            pbest_diff_indices = [i for i in range(6) if new_ops[i] != pbest_ops[i]]
-            if len(pbest_diff_indices) >= 2:
-                idx = self.rng.choice(pbest_diff_indices)
-                old_op = new_ops[idx]
-                new_ops[idx] = pbest_ops[idx]
-                reasons.append(
-                    f"Guided by Cognitive pbest comparison (k-1 rule), reverted Edge ({EDGE_NAMES[idx]}) from "
-                    f"`{old_op}` back to `{pbest_ops[idx]}` to restore an effective feature pathway"
-                )
+            strategy = self._strategy(user_prompt, pid, block_txt)
+            examples = samples.get(pid, {})
+            high = [arch_str_to_ops(r["encoding"]) for r in examples.get("high", [])]
+            low = [arch_str_to_ops(r["encoding"]) for r in examples.get("low", [])]
+            if strategy == "social" and not (high or low):
+                strategy = "inertia"
+            gbest_arch = retrieved_gbest if strategy == "social" else None
+            restore = False
+            protected = None
+            if strategy == "cognitive":
+                different = [i for i in range(6) if curr_ops[i] != pbest_ops[i]]
+                protected = self.rng.choice(different)
+                new_ops[protected] = pbest_ops[protected]
+                restore = new_ops == list(pbest_ops)
+                direction = "Recover effective pathways after validation declined."
+                reasons.append(f"Validation fell. Restore the personal-best operator on {EDGE_NAMES[protected]}")
+            elif strategy == "social":
+                def contrast(i: int, op: str) -> float:
+                    good = sum(x[i] == op for x in high) / max(1, len(high))
+                    bad = sum(x[i] == op for x in low) / max(1, len(low))
+                    return good - bad
 
-            # Social pull under k - 1 partial-adoption rule (adopt 1 differing edge only when k >= 2)
-            gbest_diff_indices = [i for i in range(6) if new_ops[i] != gbest_ops[i]]
-            if len(gbest_diff_indices) >= 2:
-                idx = self.rng.choice(gbest_diff_indices)
-                old_op = new_ops[idx]
-                new_ops[idx] = gbest_ops[idx]
-                reasons.append(
-                    f"Guided by Social gbest comparison (k-1 rule), updated Edge ({EDGE_NAMES[idx]}) from "
-                    f"`{old_op}` to `{gbest_ops[idx]}` to adopt a proven global-best topological motif"
+                _, idx, op = max(
+                    (contrast(i, op) - contrast(i, old), i, op)
+                    for i, old in enumerate(curr_ops) for op in NAS_BENCH_201_OPS if op != old
                 )
+                new_ops[idx] = op
+                region = "input" if idx in (0, 1, 3) else "output" if idx >= 4 else "intermediate"
+                direction = f"Favor {op} on {region} paths based on measured examples."
+                reasons.append(f"Compared {len(high)} high and {len(low)} low samples on {EDGE_NAMES[idx]}")
+            else:
+                direction = "Increase 3x3 convolutions near the input and retain output shortcuts."
+                targets = [i for i in (0, 1, 3, 2, 4, 5) if new_ops[i] != "nor_conv_3x3"]
+                if targets:
+                    new_ops[targets[0]] = "nor_conv_3x3"
+                else:
+                    new_ops[5] = "skip_connect"
+                    direction = "Introduce a shortcut at the output to balance spatial filtering."
+                reasons.append(direction)
 
-            forbidden: set[str] = {curr_arch, pbest_arch, gbest_arch} | tabu_1hop
+            forbidden: set[str] = {curr_arch, pbest_arch} | blocked.get(pid, set())
+            if gbest_arch is not None:
+                forbidden.add(gbest_arch)
+            forbidden.update(ops_to_arch_str(ops) for ops in high + low)
             if prev_arch is not None:
                 forbidden.add(prev_arch)
             if dup_arch is not None:
@@ -547,10 +678,13 @@ class MockLLMClient(BaseLLMClient):
                 forbidden.add(peer_arch)
 
             # Exploratory or novelty-witness correction if unchanged or colliding with any forbidden reference
+            def novel(arch: str) -> bool:
+                return arch not in forbidden and has_active_path(arch)
+
             cand_arch = ops_to_arch_str(new_ops)
-            if cand_arch in forbidden or not has_active_path(cand_arch):
+            if not restore and not novel(cand_arch):
                 preferred = ["nor_conv_3x3", "nor_conv_1x1", "skip_connect", "avg_pool_3x3"]
-                edge_order = list(range(6))
+                edge_order = [i for i in range(6) if i != protected]
                 self.rng.shuffle(edge_order)
                 escaped = False
                 for idx in edge_order:
@@ -561,7 +695,7 @@ class MockLLMClient(BaseLLMClient):
                         trial_ops = list(new_ops)
                         trial_ops[idx] = chosen
                         trial_arch = ops_to_arch_str(trial_ops)
-                        if trial_arch not in forbidden and has_active_path(trial_arch):
+                        if novel(trial_arch):
                             old_op = new_ops[idx]
                             new_ops = trial_ops
                             cand_arch = trial_arch
@@ -574,7 +708,7 @@ class MockLLMClient(BaseLLMClient):
                     if escaped:
                         break
                 if not escaped:
-                    idx = self.rng.randrange(6)
+                    idx = self.rng.choice(edge_order)
                     alt_ops = [op for op in NAS_BENCH_201_OPS if op != new_ops[idx]]
                     old_op = new_ops[idx]
                     new_ops[idx] = self.rng.choice(alt_ops)
@@ -591,10 +725,8 @@ class MockLLMClient(BaseLLMClient):
             if dup_arch is not None:
                 witness_parts.append(self._witness_clause("llm_duplicate", new_arch, dup_arch))
             witness_parts.append(self._witness_clause("pbest", new_arch, pbest_arch))
-            witness_parts.append(
-                self._witness_clause("gbest", new_arch, gbest_arch)
-                + " (not in gbest 1-hop tabu)"
-            )
+            if gbest_arch is not None:
+                witness_parts.append(self._witness_clause("gbest", new_arch, gbest_arch))
             for peer_pid, peer_arch in batch_chosen:
                 witness_parts.append(self._witness_clause(f"peer P{peer_pid}", new_arch, peer_arch))
 
@@ -603,9 +735,11 @@ class MockLLMClient(BaseLLMClient):
             proposals.append(
                 {
                     "particle_id": pid,
+                    "strategy": strategy,
+                    "direction": direction,
                     "reason": f"Operator changes: {diff_summary}. Rationale: " + "; ".join(reasons) + ".",
                     "draft_edges": draft_edges,
-                    "novelty_witness": "; ".join(witness_parts),
+                    "novelty_witness": "restore pbest" if restore else "; ".join(witness_parts),
                     "new_encoding": new_arch,
                 }
             )

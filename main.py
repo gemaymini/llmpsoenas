@@ -230,6 +230,24 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         ),
     )
     parser.add_argument(
+        "--social-max-per-group",
+        type=int,
+        default=_d(PSOConfig.social_max_per_group),
+        help="Max high/low tool reads per group per particle (default 4, 0 disables tools, duplicate repair and crowding relocation)",
+    )
+    parser.add_argument(
+        "--crowding-radius",
+        type=int,
+        default=_d(PSOConfig.crowding_radius),
+        help="Maximum Hamming distance between a neighborhood center and a member (0-5)",
+    )
+    parser.add_argument(
+        "--crowding-capacity",
+        type=int,
+        default=_d(PSOConfig.crowding_capacity),
+        help="Maximum particles per neighborhood including its center (0 disables LLM relocation)",
+    )
+    parser.add_argument(
         "--gbest-update-mode",
         type=str,
         default=_d(PSOConfig.gbest_update_mode),
@@ -813,6 +831,17 @@ def main(argv: list[str] | None = None) -> int:
                 if "dedup_mutation_prob" in explicit_keys
                 else saved_exp_cfg.pso.dedup_mutation_prob
             ),
+            crowding_radius=(
+                args.crowding_radius if "crowding_radius" in explicit_keys else saved_exp_cfg.pso.crowding_radius
+            ),
+            crowding_capacity=(
+                args.crowding_capacity if "crowding_capacity" in explicit_keys else saved_exp_cfg.pso.crowding_capacity
+            ),
+            social_max_per_group=(
+                args.social_max_per_group
+                if "social_max_per_group" in explicit_keys
+                else saved_exp_cfg.pso.social_max_per_group
+            ),
             gbest_update_mode=(
                 args.gbest_update_mode
                 if "gbest_update_mode" in explicit_keys
@@ -867,6 +896,9 @@ def main(argv: list[str] | None = None) -> int:
             early_stop_patience=args.patience,
             max_true_queries=args.max_true_queries,
             dedup_mutation_prob=args.dedup_mutation_prob,
+            crowding_radius=args.crowding_radius,
+            crowding_capacity=args.crowding_capacity,
+            social_max_per_group=args.social_max_per_group,
             gbest_update_mode=args.gbest_update_mode,
             show_nasbench201=args.show_nasbench201,
             seed=seeds[0],

@@ -64,6 +64,10 @@ class InertiaRecord:
     llm_raw_arch: Optional[str] = None
     llm_raw_proxy_score: Optional[float] = None
     llm_raw_true_val_acc: Optional[float] = None
+    strategy: str = ""
+    direction: str = ""
+    restored_from_arch: Optional[str] = None
+    restore_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -86,6 +90,10 @@ class InertiaRecord:
                 else None
             ),
             modification_reason=str(data["modification_reason"]),
+            strategy=str(data.get("strategy", "")),
+            direction=str(data.get("direction", "")),
+            restored_from_arch=data.get("restored_from_arch"),
+            restore_reason=data.get("restore_reason"),
             was_dedup_mutated=bool(data.get("was_dedup_mutated", False)),
             llm_raw_arch=(
                 normalize_arch_str(str(data["llm_raw_arch"]))
