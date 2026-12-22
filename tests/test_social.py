@@ -1,4 +1,4 @@
-"""Social retrieval and novelty checks independent of network or benchmark files."""
+"""Social retrieval, round-limit DSML prevention, and retry quota tests."""
 
 from __future__ import annotations
 
@@ -12,7 +12,12 @@ from llm_pso_nas.benchmark import MockNASBench201Evaluator
 from llm_pso_nas.config import ExperimentConfig, LLMConfig, PSOConfig, SOCIAL_MAX_PER_GROUP
 from llm_pso_nas.llm.client import LLMResponse, MockLLMClient, OpenAILLMClient
 from llm_pso_nas.llm.social import SocialKnowledgeBase
-from llm_pso_nas.llm.tool_calling import ToolSession
+from llm_pso_nas.llm.tool_calling import (
+    PROPOSE_MAX_TOOL_ROUNDS,
+    RETRY_EXTRA_TOOL_ROUNDS,
+    ROUND_LIMIT_NOTICE,
+    ToolSession,
+)
 from llm_pso_nas.optimizer import LLMPSONASOptimizer
 from llm_pso_nas.particle import ArchSnapshot, Particle
 from llm_pso_nas.proxies import build_proxy_evaluator
@@ -58,8 +63,13 @@ class TestSocialRetrieval(unittest.TestCase):
 
     def test_read_only_tools_rank_by_validation_and_follow_particle_choices(self) -> None:
         kb = self.knowledge()
+        self.assertEqual(ToolSession(kb).max_rounds, 8)
+        self.assertEqual(PROPOSE_MAX_TOOL_ROUNDS, 8)
+        self.assertEqual(RETRY_EXTRA_TOOL_ROUNDS, 3)
         self.assertNotIn("groups", vars(kb))
         self.assertNotIn(self.archs[2], json.dumps(kb.functions))
+        check_desc = next(f["description"] for f in kb.functions if f["name"] == "check_encodings")
+        self.assertIn("2-4", check_desc)
 
         def query(pid, high, low, order):
             return kb.execute("query_social", json.dumps({
@@ -106,16 +116,14 @@ class TestSocialRetrieval(unittest.TestCase):
                          ["already_queried", "below_proxy_gate", None, None])
         self.assertNotIn("groups", vars(kb))
 
-    def test_chat_payloads_parallel_reads_then_check_then_targeted_repair(self) -> None:
+    def test_chat_payloads_reads_then_batch_check_then_targeted_repair(self) -> None:
         # Capture requests from the production client without network access.
         client = OpenAILLMClient(LLMConfig(api_key="test", model="deepseek-flash", thinking=True))
         client._sdk_client = None
         self.opt.llm = client
-        # Make gbest distinct from the particle positions and personal bests.
         anchor = ArchSnapshot(self.archs[1], 1, 94)
         self.batch[0].pbest = anchor
-        self.batch[1].current = self.batch[1].pbest = anchor
-        hit, peer, revised = self.archs[3], cell("222222"), cell("223322")
+        hit, alt, revised = self.archs[3], cell("222222"), cell("223322")
 
         def call(cid, name, **args):
             return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
@@ -127,46 +135,105 @@ class TestSocialRetrieval(unittest.TestCase):
         responses = [
             response(calls=[
                 call("a", "query_social", particle_id=7, high_count=1, low_count=2, order="nearest"),
-                call("b", "query_social", particle_id=9, high_count=2, low_count=1, order="performance"),
             ]),
-            response(calls=[call("c", "check_encodings", particle_id=7, encodings=[hit, revised])]),
-            response(reply({7: hit, 9: peer}, "social").content),
-            response(reply({7: revised, 9: cell("444444")}, "social").content),
+            response(calls=[call("c", "check_encodings", particle_id=7, encodings=[hit, alt, revised])]),
+            response(reply({7: hit}, "social").content),
+            response(reply({7: revised}, "social").content),
         ]
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             client, "_post_urllib_json", side_effect=responses
         ) as post:
             self.opt.cfg.pso.output_dir = tmp
-            proposals = self.opt._request_batch_proposals(self.batch, 1, 0)
+            proposal = self.opt._request_particle_proposal(self.batch[0], 1)
         first, second, third, fourth = [c.args[1] for c in post.call_args_list]
         self.assertEqual(first["tool_choice"], "auto")
         self.assertEqual({t["function"]["name"] for t in first["tools"]},
                          {"query_social", "check_encodings", "get_gbest"})
         self.assertEqual(len(first["messages"]), 1)
+        self.assertIn("2-4 candidate encodings", first["messages"][0]["content"])
         for arch in [self.best.arch_str, *self.archs[2:-1]]:
             self.assertNotIn(arch, json.dumps(first))
         self.assertNotIn("Forbidden codes:", first["messages"][0]["content"])
         self.assertIn("gbest validation accuracy =", first["messages"][0]["content"])
         msgs = second["messages"]
-        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool"])
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool"])
         self.assertEqual(msgs[1]["reasoning_content"], "opaque-provider-state")
         self.assertEqual(msgs[1]["tool_calls"], responses[0]["choices"][0]["message"]["tool_calls"])
-        self.assertEqual([m["tool_call_id"] for m in msgs[2:]], ["a", "b"])
+        self.assertEqual(msgs[2]["tool_call_id"], "a")
         self.assertEqual(json.loads(msgs[2]["content"])["high"][0]["encoding"], self.archs[2])
-        self.assertEqual(len(json.loads(msgs[3]["content"])["low"]), 1)
         check = third["messages"][-1]
         self.assertEqual(check["tool_call_id"], "c")
-        self.assertEqual([r["already_queried"] for r in json.loads(check["content"])["checks"]], [True, False])
-        self.assertNotIn(hit, fourth["messages"][-1]["content"])
-        self.assertIn(hit, fourth["messages"][-2]["content"])
-        self.assertEqual(proposals[7].new_arch, revised)
-        self.assertEqual(proposals[9].new_arch, peer)
-        proposal, repair = self.opt.llm_traces
-        self.assertEqual(len(proposal["tool_rounds"]), 2)
-        self.assertEqual(repair["particle_ids"], [7])
-        self.assertFalse(repair["tool_rounds"])
+        self.assertEqual(
+            [r["already_queried"] for r in json.loads(check["content"])["checks"]],
+            [True, False, False],
+        )
+        self.assertIn(hit, fourth["messages"][-1]["content"])
+        self.assertEqual(proposal.new_arch, revised)
+        prop_trace, repair_trace = self.opt.llm_traces
+        self.assertEqual(len(prop_trace["tool_rounds"]), 2)
+        self.assertEqual(repair_trace["particle_id"], 7)
+        self.assertFalse(repair_trace["tool_rounds"])
         self.assertEqual(self.opt.benchmark.total_val_query_calls, 0)
         self.assertEqual(self.opt.proxy.num_evaluations, 0)
+
+    def test_deepseek_round_limit_omits_tools_and_retry_or_repair_cleans_dsml_with_extra_quota(self) -> None:
+        client = OpenAILLMClient(LLMConfig(api_key="test", model="deepseek-flash", thinking=False))
+        client._sdk_client = None
+        self.opt.llm = client
+        anchor = ArchSnapshot(self.archs[1], 1, 94)
+        p7 = Particle(7, ArchSnapshot(self.archs[-1], 6, None), anchor)
+        self.opt.particles = [p7]
+        hit, revised = self.archs[3], cell("223322")
+
+        def call(cid, name, **args):
+            return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+        def response(content=None, calls=None):
+            return {"choices": [{"message": {"content": content, "tool_calls": calls}}]}
+
+        # Exhaust all 8 rounds on attempt=1, emit a dirty `<｜｜DSML｜｜ calls>` reply on the 9th turn,
+        # then on attempt=2 verify dirty DSML was purged and +3 extra tool rounds are available,
+        # then hit an already-queried arch and verify `social_repair` gets +3 more rounds!
+        attempt1_rounds = [
+            response(calls=[call("r1", "query_social", particle_id=7, high_count=1, low_count=1, order="nearest")]),
+            *[
+                response(calls=[call(f"r{i}", "check_encodings", particle_id=7, encodings=[hit, revised])])
+                for i in range(2, 9)
+            ],
+            response(content='Thinking aloud...\n<｜｜DSML｜｜ calls><invoke name="check_encodings">{}</invoke>'),
+        ]
+        attempt2_and_repair = [
+            response(calls=[call("r9", "check_encodings", particle_id=7, encodings=[hit, revised])]),
+            response(content=reply({7: hit}, "social").content),
+            response(calls=[call("r10", "check_encodings", particle_id=7, encodings=[revised, cell("232323")])]),
+            response(content=reply({7: revised}, "social").content),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            client, "_post_urllib_json", side_effect=attempt1_rounds + attempt2_and_repair
+        ) as post:
+            self.opt.cfg.pso.output_dir = tmp
+            proposal = self.opt._request_particle_proposal(p7, 1)
+
+        self.assertEqual(proposal.new_arch, revised)
+        payloads = [c.args[1] for c in post.call_args_list]
+        # Turn index 8 is the round-limit finale turn after 8 tool rounds:
+        finale_payload = payloads[8]
+        self.assertNotIn("tools", finale_payload)
+        self.assertNotIn("tool_choice", finale_payload)
+        self.assertTrue(finale_payload["messages"][-1]["content"].endswith(ROUND_LIMIT_NOTICE))
+
+        # Turn index 9 is attempt=2: dirty DSML reply must NOT remain in messages, and tools are re-enabled!
+        attempt2_payload = payloads[9]
+        self.assertNotIn("DSML", json.dumps(attempt2_payload["messages"]))
+        self.assertNotIn("Thinking aloud...", json.dumps(attempt2_payload["messages"]))
+        self.assertEqual(attempt2_payload["tool_choice"], "auto")
+        self.assertIn("tools", attempt2_payload)
+
+        # Turn index 11 is social_repair: extra tool rounds allow calling `check_encodings` in repair too!
+        repair_payload = payloads[11]
+        self.assertEqual(repair_payload["tool_choice"], "auto")
+        self.assertIn("tools", repair_payload)
+        self.assertNotIn("DSML", json.dumps(repair_payload["messages"]))
 
     def test_responses_replays_output_and_limits_rounds(self) -> None:
         client = OpenAILLMClient(LLMConfig(api_key="test", model="test", api_mode="responses"))
@@ -185,7 +252,9 @@ class TestSocialRetrieval(unittest.TestCase):
         result = second["input"][-1]
         self.assertEqual(result["type"], "function_call_output")
         self.assertEqual(result["call_id"], "f")
-        self.assertIn("error", json.loads(result["output"]))
+        parsed_err, end_idx = json.JSONDecoder().raw_decode(result["output"])
+        self.assertIn("error", parsed_err)
+        self.assertEqual(result["output"][end_idx:].strip(), ROUND_LIMIT_NOTICE)
         self.assertEqual(final.content, "final")
 
     def test_sdk_transmits_native_tool_messages(self) -> None:
@@ -259,13 +328,13 @@ class TestSocialRetrieval(unittest.TestCase):
     def test_repaired_edits_still_pass_through_the_dual_truth_gate(self) -> None:
         init = [cell("111111"), cell("222222"), cell("333333")]
         below, above, peer = cell("123123"), cell("231231"), cell("321321")
-        scores = dict(zip(init + [below, above, peer], (100, 180, 140, 20, 200, 30)))
-        values = dict(zip(init + [above], (95, 81, 87, 90)))
-        # The highest proxy score belongs to an inferior architecture. One repair
-        # is below the gate, the other qualifies for deterministic validation.
+        scores = dict(zip(init + [below, above, peer], (100, 140, 180, 20, 200, 30)))
+        values = dict(zip(init + [above], (95, 87, 81, 90)))
+        # The highest proxy score belongs to an inferior architecture. P0 moves to `peer` (below gate),
+        # P1 repairs duplicate to `below` (below gate), P2 repairs duplicate to `above` (deterministic query).
         with tempfile.TemporaryDirectory() as tmp:
             cfg = ExperimentConfig(pso=PSOConfig(
-                num_particles=3, llm_batch_size=3, max_iters=1, max_true_queries=4,
+                num_particles=3, max_iters=1, max_true_queries=4,
                 output_dir=tmp,
             ))
             bench = MockNASBench201Evaluator()
@@ -276,29 +345,32 @@ class TestSocialRetrieval(unittest.TestCase):
                 patch.object(proxy, "_compute_score", side_effect=scores.__getitem__),
                 patch.object(bench, "_query_validation_impl", side_effect=values.__getitem__),
                 patch.object(opt.llm, "generate", side_effect=[
-                    reply({0: init[2], 1: init[0], 2: peer}),
-                    reply({0: below, 1: above}),
+                    reply({0: peer}),
+                    reply({1: init[2]}),
+                    reply({1: below}),
+                    reply({2: init[0]}),
+                    reply({2: above}),
                 ]),
             ):
                 result = opt.run()
         self.assertEqual(bench.total_val_query_calls, 4)
         self.assertEqual(bench.queried_val_archive, values)
         self.assertEqual(opt.proxy_only_archive, {below: 20, peer: 30})
-        self.assertEqual([p.current.arch_str for p in result.final_particles], [below, above, peer])
-        self.assertEqual(result.final_particles[1].pbest.arch_str, above)
+        self.assertEqual([p.current.arch_str for p in result.final_particles], [peer, below, above])
+        self.assertEqual(result.final_particles[2].pbest.arch_str, above)
         self.assertEqual(result.gbest_snapshot, ArchSnapshot(init[0], 100, 95))
         self.assertEqual(result.history[0].num_dedup_mutations_this_iter, 0)
         self.assertEqual(result.history[0].num_true_queries_this_iter, 1)
 
     def test_disabling_selection_and_legacy_config(self) -> None:
-        self.assertEqual(PSOConfig.from_dict({}).social_max_per_group, 4)
+        self.assertEqual(PSOConfig.from_dict({"llm_batch_size": 2, "gbest_update_mode": "per_batch"}).social_max_per_group, 4)
         for invalid in (-1, SOCIAL_MAX_PER_GROUP + 1):
             with self.assertRaises(ValueError):
                 PSOConfig(social_max_per_group=invalid)
         self.opt.cfg.pso.social_max_per_group = 0
         self.opt.save_llm_traces = False
         with patch.object(self.opt.llm, "generate", return_value=reply({7: self.archs[0]})) as llm:
-            self.opt._request_batch_proposals(self.batch[:1], 1, 0)
+            self.opt._request_particle_proposal(self.batch[0], 1)
         llm.assert_called_once()
         prompt = llm.call_args.kwargs["user_prompt"]
         self.assertNotIn("Forbidden codes:", prompt)

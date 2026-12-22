@@ -174,7 +174,6 @@ class PSOConfig:
     """Configuration for the LLM-assisted PSO algorithm."""
 
     num_particles: int = 10
-    llm_batch_size: int = 2
     max_iters: int = 20
     # Early stopping with k-round warmup (first warmup_iters rounds are excluded from patience counting)
     enable_early_stopping: bool = True
@@ -192,9 +191,6 @@ class PSOConfig:
     query_prob_kappa: float = 0.35
     query_prob_tau_min: float = 0.08
     query_prob_tau_max: float = 0.35
-    # "per_batch": update gbest immediately after each mini-batch (asynchronous PSO)
-    # "per_iteration": update gbest after all mini-batches in the current round finish (synchronous PSO)
-    gbest_update_mode: Literal["per_batch", "per_iteration"] = "per_batch"
     # Avoid sampling completely disconnected (Node 0 -/-> Node 3) cells during random init
     avoid_disconnected: bool = False
     # Whether to explicitly state in the prompt that the search space is NAS-Bench-201 (False by default)

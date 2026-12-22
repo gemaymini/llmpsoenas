@@ -179,12 +179,6 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         help="Swarm population size N",
     )
     parser.add_argument(
-        "--llm-batch-size",
-        type=int,
-        default=_d(PSOConfig.llm_batch_size),
-        help="Mini-batch size sent to LLM",
-    )
-    parser.add_argument(
         "--max-iters",
         type=int,
         default=_d(PSOConfig.max_iters),
@@ -246,13 +240,6 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
         type=int,
         default=_d(PSOConfig.crowding_capacity),
         help="Maximum particles per neighborhood including its center (0 disables LLM relocation)",
-    )
-    parser.add_argument(
-        "--gbest-update-mode",
-        type=str,
-        default=_d(PSOConfig.gbest_update_mode),
-        choices=["per_batch", "per_iteration"],
-        help="When to update gbest across mini-batches within an iteration",
     )
     parser.add_argument(
         "--show-nasbench201",
@@ -796,11 +783,6 @@ def main(argv: list[str] | None = None) -> int:
                 if "num_particles" in explicit_keys
                 else saved_exp_cfg.pso.num_particles
             ),
-            llm_batch_size=(
-                args.llm_batch_size
-                if "llm_batch_size" in explicit_keys
-                else saved_exp_cfg.pso.llm_batch_size
-            ),
             max_iters=(
                 args.max_iters
                 if "max_iters" in explicit_keys
@@ -841,11 +823,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.social_max_per_group
                 if "social_max_per_group" in explicit_keys
                 else saved_exp_cfg.pso.social_max_per_group
-            ),
-            gbest_update_mode=(
-                args.gbest_update_mode
-                if "gbest_update_mode" in explicit_keys
-                else saved_exp_cfg.pso.gbest_update_mode
             ),
             show_nasbench201=(
                 args.show_nasbench201
@@ -889,7 +866,6 @@ def main(argv: list[str] | None = None) -> int:
 
         base_pso_cfg = PSOConfig(
             num_particles=args.num_particles,
-            llm_batch_size=args.llm_batch_size,
             max_iters=args.max_iters,
             enable_early_stopping=not args.no_early_stop,
             warmup_iters=args.warmup_iters,
@@ -899,7 +875,6 @@ def main(argv: list[str] | None = None) -> int:
             crowding_radius=args.crowding_radius,
             crowding_capacity=args.crowding_capacity,
             social_max_per_group=args.social_max_per_group,
-            gbest_update_mode=args.gbest_update_mode,
             show_nasbench201=args.show_nasbench201,
             seed=seeds[0],
             output_dir=args.output_dir,

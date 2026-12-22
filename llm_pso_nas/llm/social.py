@@ -25,7 +25,7 @@ def _function(name: str, description: str, **properties: dict) -> dict:
 
 
 class SocialKnowledgeBase:
-    """Batch-scoped capability. No benchmark, model, filesystem or evaluation access."""
+    """Session-scoped read-only capability. No benchmark, model, filesystem or evaluation access."""
 
     def __init__(
         self,
@@ -52,14 +52,15 @@ class SocialKnowledgeBase:
                 "High and low are split by validation accuracy, keeping ties together. "
                 "Performance order starts at each extreme. Nearest/farthest use edge distance "
                 "to current within each group. Repeated calls read more unseen examples "
-                f"up to {limit} per group per particle across this batch.",
+                f"up to {limit} per group per particle across this session.",
                 particle_id=pid, high_count=count, low_count=count,
                 order={"type": "string", "enum": ["performance", "nearest", "farthest"]},
             ),
             _function(
                 "check_encodings",
                 "Check draft cells against the full validation archive and cached proxy gate. "
-                "No evaluation occurs. Change blocked drafts before final submission.",
+                "No evaluation occurs. Batch 2-4 candidate encodings per call rather than checking "
+                "1 at a time, then pick an unblocked candidate or revise if all are blocked.",
                 particle_id=pid,
                 encodings={"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8},
             ),
@@ -105,7 +106,7 @@ class SocialKnowledgeBase:
                 raise ValueError(f"Expected exactly {schema['required']}")
             pid = args["particle_id"]
             if type(pid) is not int or pid not in self.particles:
-                raise ValueError("Unknown particle_id in this batch")
+                raise ValueError("Unknown particle_id in this session")
             particle = self.particles[pid]
             if name == "query_social":
                 counts = (args["high_count"], args["low_count"])

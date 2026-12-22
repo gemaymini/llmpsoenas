@@ -1,6 +1,7 @@
-"""Search strategies, one-step recovery and crowding under the existing query gate."""
+"""Search strategies, cognitive deadlock prevention, pbest restoration and crowding."""
 
 import json
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -8,7 +9,7 @@ from unittest.mock import patch
 from llm_pso_nas.benchmark import MockNASBench201Evaluator
 from llm_pso_nas.config import ExperimentConfig, PSOConfig
 from llm_pso_nas.llm.client import LLMResponse, MockLLMClient
-from llm_pso_nas.llm.prompt import build_pso_batch_prompt, parse_llm_batch_proposals
+from llm_pso_nas.llm.prompt import ParticleProposal, build_pso_prompt, parse_llm_proposal
 from llm_pso_nas.llm.relocation import RelocationKnowledgeBase
 from llm_pso_nas.optimizer import LLMPSONASOptimizer
 from llm_pso_nas.optimizer.llm_pso import IterationSummary
@@ -21,9 +22,9 @@ def cell(digits):
     return ops_to_arch_str([NAS_BENCH_201_OPS[int(i)] for i in digits])
 
 
-def proposal(pid, strategy, arch):
+def proposal(pid, strategy, arch, direction="Favor 3x3 input filters."):
     return {
-        "particle_id": pid, "strategy": strategy, "direction": "Favor 3x3 input filters.",
+        "particle_id": pid, "strategy": strategy, "direction": direction,
         "reason": "Validation declined." if strategy == "cognitive" else "Explore more spatial paths.",
         "new_encoding": arch,
     }
@@ -38,13 +39,13 @@ class TestStrategies(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfg = ExperimentConfig(pso=PSOConfig(
-            output_dir=tmp.name, num_particles=n, llm_batch_size=n, max_iters=iterations, **options,
+            output_dir=tmp.name, num_particles=n, max_iters=iterations, **options,
         ))
         return LLMPSONASOptimizer(
             cfg, build_proxy_evaluator("param_count"), MockNASBench201Evaluator(), MockLLMClient(),
         )
 
-    def test_explicit_strategy_and_direction_and_real_pbest_adoption(self):
+    def test_explicit_strategy_direction_pbest_adoption_and_current_eq_pbest_ban(self):
         curr, best = cell("111111"), cell("331111")
         p = Particle(0, ArchSnapshot(curr, 1), ArchSnapshot(best, 2, 90))
         valid = proposal(0, "cognitive", cell("311211"))
@@ -54,47 +55,80 @@ class TestStrategies(unittest.TestCase):
             dict(valid, new_encoding=cell("211111")),
         ):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
-                parse_llm_batch_proposals(answer(entry).content, [p])
-        move = parse_llm_batch_proposals(answer(valid).content, [p])[0]
+                parse_llm_proposal(answer(entry).content, p)
+        move = parse_llm_proposal(answer(valid).content, p)
         self.assertFalse(move.restores(p))
         self.assertEqual(move.strategy, "cognitive")
 
-    def test_social_claim_requires_samples_for_the_same_particle(self):
+        # Exact pbest restoration requires current != pbest
+        full_restore = parse_llm_proposal(answer(proposal(0, "cognitive", best)).content, p)
+        self.assertTrue(full_restore.restores(p))
+
+        # When current == pbest, cognitive is disabled in prompt AND rejected in validator & restores()
+        at_best = Particle(0, ArchSnapshot(best, 2, 90), ArchSnapshot(best, 2, 90))
+        prompt_at_best = build_pso_prompt(at_best, at_best.pbest)
+        self.assertIn("Allowed strategies: inertia, social.", prompt_at_best)
+        self.assertIn("Cognitive disabled (`current == pbest`)", prompt_at_best)
+        self.assertFalse(
+            ParticleProposal(0, best, "noop", strategy="cognitive", direction="stay").restores(at_best)
+        )
+        with self.assertRaisesRegex(ValueError, "current == pbest"):
+            parse_llm_proposal(answer(proposal(0, "cognitive", best)).content, at_best)
+        with self.assertRaisesRegex(ValueError, "current == pbest"):
+            parse_llm_proposal(answer(proposal(0, "cognitive", curr)).content, at_best)
+
+    def test_social_claim_requires_samples_from_each_available_group(self):
         opt = self.optimizer(4)
         opt._initialize_swarm()
-        p, other = opt.particles[:2]
+        p = opt.particles[0]
         candidate = cell("123321")
         self.assertNotIn(candidate, opt.benchmark.queried_val_archive)
         reads = []
 
         def reply(user_prompt, tools):
             reads.append(user_prompt)
-            pid = other.particle_id if len(reads) == 1 else p.particle_id
-            tools.knowledge.execute("query_social", json.dumps({
-                "particle_id": pid, "high_count": 1, "low_count": 1, "order": "nearest",
-            }))
-            return answer(proposal(0, "social", candidate), proposal(1, "inertia", cell("123123")))
+            # First attempt only reads high_count=1, low_count=0 (missing low group);
+            # second attempt reads low_count=1 so social evidence is complete.
+            if len(reads) == 1:
+                tools.knowledge.execute("query_social", json.dumps({
+                    "particle_id": p.particle_id, "high_count": 1, "low_count": 0, "order": "nearest",
+                }))
+            else:
+                tools.knowledge.execute("query_social", json.dumps({
+                    "particle_id": p.particle_id, "high_count": 0, "low_count": 1, "order": "nearest",
+                }))
+            return answer(proposal(p.particle_id, "social", candidate))
 
         with patch.object(opt.llm, "generate", side_effect=reply):
-            moves = opt._request_batch_proposals([p, other], 1, 0)
+            move = opt._request_particle_proposal(p, 1)
         self.assertEqual(len(reads), 2)
         self.assertIn("query_social results", reads[-1])
-        self.assertEqual(moves[0].strategy, "social")
+        self.assertEqual(move.strategy, "social")
         self.assertEqual(opt.benchmark.total_val_query_calls, 4)
 
-    def test_cognitive_recovery_is_local_and_only_the_final_move_is_evaluated(self):
+    def test_cognitive_recovery_passes_old_current_and_forward_direction_to_after_restore(self):
         start, peer, low, other = map(cell, ("111111", "444444", "331111", "244444"))
         follow, other2, partial = map(cell, ("131211", "224444", "131111"))
+        restore_dir = (
+            "Lock in pbest operator on 0->1 (replacing it degraded validation), "
+            "and depart from pbest next by adjusting mid/late convolutional branches."
+        )
         for full in (True, False):
             with self.subTest(full=full):
                 opt = self.optimizer(2)
                 target = start if full else partial
                 replies = [
-                    answer(proposal(0, "inertia", low), proposal(1, "inertia", other)),
-                    answer(proposal(0, "cognitive", target), proposal(1, "inertia", other2)),
+                    # Iteration 1: P0 -> low, P1 -> other
+                    answer(proposal(0, "inertia", low)),
+                    answer(proposal(1, "inertia", other)),
+                    # Iteration 2: P0 -> cognitive (full restore or partial)
+                    answer(proposal(0, "cognitive", target, direction=restore_dir)),
                 ]
                 if full:
-                    replies.append(answer(proposal(0, "inertia", follow)))
+                    # Immediate follow-up `after_restore` for P0 before P1 runs
+                    replies.append(answer(proposal(0, "inertia", follow, direction="Favor 3x3 input filters.")))
+                replies.append(answer(proposal(1, "inertia", other2)))
+
                 with patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=[start, peer]), \
                      patch.object(opt.llm, "generate", side_effect=replies) as generate, \
                      patch.object(opt.proxy, "evaluate", side_effect=[1, 1, 2, 2, 3, 3]) as evaluate, \
@@ -106,7 +140,7 @@ class TestStrategies(unittest.TestCase):
                 self.assertEqual(result.history[-1].strategy_counts, {
                     "inertia": 1 + int(full), "cognitive": 1, "social": 0, "fallback": 0,
                 })
-                self.assertEqual(generate.call_count, 2 + int(full))
+                self.assertEqual(generate.call_count, 4 + int(full))
                 particle = result.final_particles[0]
                 self.assertEqual(particle.current.arch_str, follow if full else partial)
                 self.assertEqual(particle.inertia.prev_arch, start if full else low)
@@ -114,41 +148,63 @@ class TestStrategies(unittest.TestCase):
                 self.assertEqual(Particle.from_dict(particle.to_dict()), particle)
                 self.assertEqual(result.gbest_snapshot.arch_str, particle.current.arch_str)
                 if full:
-                    trace = opt.llm_traces[-1]
-                    self.assertEqual(trace["phase"], "after_restore")
-                    self.assertEqual(trace["particle_ids"], [0])
-                    self.assertIn(f"**Current Encoding**: `{start}`", trace["prompt"])
-                    self.assertIn("Allowed strategies: inertia, social.", trace["prompt"])
-                    self.assertNotIn("### Particle ID: 1", trace["prompt"])
-                    self.assertIsNot(generate.call_args_list[1].kwargs["tools"], generate.call_args.kwargs["tools"])
-                prompt = build_pso_batch_prompt([particle], result.gbest_snapshot)
-                self.assertIn("Macro direction: Favor 3x3 input filters.", prompt)
-                self.assertIn("Actual 3x3 conv count: " + ("0 -> 1" if full else "2 -> 1"), prompt)
-                self.assertIn("Output operators", prompt)
+                    after_trace = next(t for t in opt.llm_traces if t["phase"] == "after_restore")
+                    self.assertEqual(after_trace["particle_id"], 0)
+                    self.assertIn(f"**Current Encoding**: `{start}`", after_trace["prompt"])
+                    self.assertIn(f"Previous Original Encoding: `{low}`", after_trace["prompt"])
+                    self.assertIn(f"Macro direction: {restore_dir}", after_trace["prompt"])
+                    self.assertIn("Allowed strategies: inertia, social.", after_trace["prompt"])
+                    self.assertNotIn("### Particle ID: 1", after_trace["prompt"])
+                # Next round particle improved pbest (`current == pbest`), so cognitive is disabled!
+                next_prompt = build_pso_prompt(particle, result.gbest_snapshot, iteration=3)
+                expected_dir = "Favor 3x3 input filters." if full else restore_dir
+                self.assertIn(f"Macro direction: {expected_dir}", next_prompt)
+                self.assertIn("Actual 3x3 conv count: " + ("0 -> 1" if full else "2 -> 1"), next_prompt)
+                self.assertIn("Allowed strategies: inertia, social.", next_prompt)
+                self.assertIn("Output operators", next_prompt)
 
-    def test_second_restoration_never_recurses(self):
-        start = cell("111111")
+    def test_second_restoration_never_recurses_and_at_pbest_rejects_cognitive(self):
+        # 1. When current == pbest at start, choosing cognitive is rejected on both attempts -> fallback
+        start, low = cell("111111"), cell("331111")
         opt = self.optimizer(1, iterations=1)
-        twice = answer(proposal(0, "cognitive", start))
+        bad_cog = answer(proposal(0, "cognitive", start))
         with patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=[start]), \
-             patch.object(opt.llm, "generate", side_effect=[twice, twice]) as generate:
+             patch.object(opt.llm, "generate", side_effect=[bad_cog, bad_cog]) as generate:
             result = opt.run()
         self.assertEqual(generate.call_count, 2)
         self.assertEqual(result.history[0].strategy_counts["fallback"], 1)
         self.assertNotEqual(result.final_particles[0].current.arch_str, start)
 
-    def crowded_run(self, score, limit, mode="per_batch"):
+        # 2. When current != pbest restores pbest in iter 2, `after_restore` rejects cognitive and never recurses
+        opt2 = self.optimizer(1, iterations=2)
+        with patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=[start]), \
+             patch.object(opt2.proxy, "evaluate", side_effect=[10, 1, 1]), \
+             patch.object(opt2.benchmark, "_query_validation_impl", side_effect=[90, 60]), \
+             patch.object(opt2.llm, "generate", side_effect=[
+                 answer(proposal(0, "inertia", low)),
+                 bad_cog,  # Iter 2 propose: valid exact restore from `low` -> `start`
+                 bad_cog,  # Iter 2 after_restore attempt 1: rejected (`After restoration...`)
+                 bad_cog,  # Iter 2 after_restore attempt 2: rejected -> fallback mutation
+             ]) as gen2:
+            res2 = opt2.run()
+        self.assertEqual(gen2.call_count, 4)
+        self.assertEqual(res2.history[-1].strategy_counts, {
+            "inertia": 0, "cognitive": 1, "social": 0, "fallback": 1,
+        })
+        self.assertNotEqual(res2.final_particles[0].current.arch_str, start)
+
+    def crowded_run(self, score, limit):
         opt = self.optimizer(4, iterations=1, crowding_capacity=2, crowding_radius=1,
-                             max_true_queries=limit, gbest_update_mode=mode)
+                             max_true_queries=limit)
         initial = list(map(cell, ("333333", "444444", "222222", "443322")))
         current = list(map(cell, ("111111", "211111", "311111", "411111")))
-        moves = answer(*(proposal(i, "inertia", arch) for i, arch in enumerate(current)))
         generate = opt.llm.generate
 
         def choose(user_prompt, tools):
             if user_prompt.startswith("Relocate particle"):
                 return generate(user_prompt, tools=tools)
-            return moves
+            pid = int(re.search(r"### Particle ID:\s*(\d+)", user_prompt)[1])
+            return answer(proposal(pid, "inertia", current[pid]))
 
         with patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=initial), \
              patch.object(opt.llm, "generate", side_effect=choose), \
@@ -179,7 +235,7 @@ class TestStrategies(unittest.TestCase):
             dist = next(c["result"] for c in calls if c["name"] == "query_distribution")
             self.assertEqual(dist["visited"], 8 + i)
             self.assertEqual(dist["validated"], 4)
-            self.assertEqual(trace["particle_ids"], [record["particle_id"]])
+            self.assertEqual(trace["particle_id"], record["particle_id"])
             self.assertEqual(record["strategy"], "social")
             self.assertGreater(record["nearest_visited_distance"], opt.cfg.pso.crowding_radius)
             self.assertEqual(json.loads(trace["response_content"])["particles"][0]["new_encoding"],
@@ -202,18 +258,17 @@ class TestStrategies(unittest.TestCase):
         self.assertEqual(self.crowded_run(1, 10)[1].history[0].replacements, records)
 
     def test_replacement_can_improve_bests_but_must_stop_at_budget(self):
-        for mode in ("per_batch", "per_iteration"):
-            opt, result, _, _ = self.crowded_run(score=110, limit=5, mode=mode)
-            summary = result.history[0]
-            self.assertEqual(len(summary.replacements), 1)
-            record = summary.replacements[0]
-            self.assertTrue(record["queried"])
-            self.assertTrue(record["pbest_updated"])
-            self.assertEqual(summary.num_true_queries_this_iter, 1)
-            self.assertEqual(summary.num_pbest_updates_this_iter, 1)
-            self.assertEqual(opt.benchmark.total_val_query_calls, 5)
-            self.assertEqual(result.gbest_snapshot.arch_str, record["current"])
-            self.assertEqual(result.gbest_snapshot.true_val_acc, 95)
+        opt, result, _, _ = self.crowded_run(score=110, limit=5)
+        summary = result.history[0]
+        self.assertEqual(len(summary.replacements), 1)
+        record = summary.replacements[0]
+        self.assertTrue(record["queried"])
+        self.assertTrue(record["pbest_updated"])
+        self.assertEqual(summary.num_true_queries_this_iter, 1)
+        self.assertEqual(summary.num_pbest_updates_this_iter, 1)
+        self.assertEqual(opt.benchmark.total_val_query_calls, 5)
+        self.assertEqual(result.gbest_snapshot.arch_str, record["current"])
+        self.assertEqual(result.gbest_snapshot.true_val_acc, 95)
 
     def test_overlapping_neighborhoods_weight_shared_members_and_skip_distant_ones(self):
         opt = self.optimizer(6, crowding_capacity=2)
@@ -222,7 +277,7 @@ class TestStrategies(unittest.TestCase):
         for p, digits in zip(opt.particles, ("111111", "211111", "311111", "121111", "131111", "444444")):
             p.current = ArchSnapshot(cell(digits), 1.0)
         with patch.object(opt.rng, "choices", wraps=opt.rng.choices) as draw:
-            records = opt._relieve_crowding([])
+            records = opt._relieve_crowding()
         # The central neighborhood has excess 3, and the two cliques have excess 1 each.
         self.assertEqual(draw.call_args_list[0].kwargs["weights"], [5, 4, 4, 4, 4, 0])
         self.assertEqual(len(records), 3)
@@ -231,11 +286,12 @@ class TestStrategies(unittest.TestCase):
     def test_recovery_can_use_social_tools_from_the_restored_current(self):
         opt = self.optimizer(4)
         opt._initialize_swarm()
+        p = opt.particles[1]  # pid=1 + iter=1 -> odd -> MockLLMClient selects `inertia` unless pid=0 + iter=1 -> odd!
         p = opt.particles[0]
         restored = p.pbest.arch_str
-        proposals = opt._request_batch_proposals([p], 1, 0, max_parse_attempts=1, after_restore=True)
+        move = opt._request_particle_proposal(p, 1, max_parse_attempts=1, after_restore=True)
         trace = opt.llm_traces[-1]
-        self.assertEqual(proposals[0].strategy, "social")
+        self.assertEqual(move.strategy, "social")
         self.assertIn("Allowed strategies: inertia, social.", trace["prompt"])
         self.assertIn("None (direction reset).", trace["prompt"])
         calls = [c for turn in trace["tool_rounds"] for c in turn["calls"]]
@@ -332,7 +388,7 @@ class TestStrategies(unittest.TestCase):
         with patch.object(opt.llm, "_mock_turn", side_effect=turn), \
              patch.object(opt.proxy, "evaluate", return_value=0.) as evaluate, \
              patch("llm_pso_nas.optimizer.llm_pso.sample_random_arch", side_effect=AssertionError):
-            choices = opt._relieve_crowding([])
+            choices = opt._relieve_crowding()
         self.assertEqual(len(steps), 4)
         self.assertEqual(len(choices), 1)
         self.assertEqual(choices[0]["current"], fresh)
@@ -345,7 +401,7 @@ class TestStrategies(unittest.TestCase):
         before = [p.to_dict() for p in opt.particles]
         direct = answer(*(proposal(i, "social", cell("314213")) for i in (0, 1)))
         with patch.object(opt.llm, "generate", return_value=direct) as generate:
-            self.assertEqual(opt._relieve_crowding([]), [])
+            self.assertEqual(opt._relieve_crowding(), [])
             self.assertEqual(generate.call_count, 4)
         self.assertEqual([p.to_dict() for p in opt.particles], before)
         self.assertEqual((opt.proxy.num_evaluations, opt.benchmark.total_val_query_calls), (0, 0))
@@ -354,18 +410,20 @@ class TestStrategies(unittest.TestCase):
         opt = self.relocation_fixture()
         with patch.object(opt.llm, "generate", side_effect=AssertionError):
             opt.cfg.pso.social_max_per_group = 0
-            self.assertEqual(opt._relieve_crowding([]), [])
+            self.assertEqual(opt._relieve_crowding(), [])
             opt.cfg.pso.social_max_per_group = 2
             opt.cfg.pso.crowding_radius = 5
             # Every possible first operator has been evaluated. No cell can be 6 edges away.
             opt.evaluated_proxy_archive[cell("011111")] = 1.
-            self.assertEqual(opt._relieve_crowding([]), [])
+            self.assertEqual(opt._relieve_crowding(), [])
         self.assertEqual(opt.proxy.num_evaluations, 0)
 
     def test_configuration_and_legacy_state(self):
         from main import parse_args
         args = parse_args(["--crowding-radius", "2", "--crowding-capacity", "0"])
         self.assertEqual((args.crowding_radius, args.crowding_capacity), (2, 0))
+        self.assertFalse(hasattr(args, "llm_batch_size"))
+        self.assertFalse(hasattr(args, "gbest_update_mode"))
         for options in ({"crowding_radius": 6}, {"crowding_capacity": -1}):
             with self.assertRaises(ValueError):
                 PSOConfig(**options)
@@ -375,3 +433,7 @@ class TestStrategies(unittest.TestCase):
         ))
         self.assertEqual(old.direction, "")
         self.assertIsNone(old.restored_from_arch)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -28,7 +28,7 @@ from llm_pso_nas.config import (
     resolve_llm_api_key,
 )
 from llm_pso_nas.llm.client import BaseLLMClient, LLMResponse, MockLLMClient, OpenAILLMClient
-from llm_pso_nas.llm.prompt import ParticleProposal, build_pso_batch_prompt, parse_llm_batch_proposals
+from llm_pso_nas.llm.prompt import ParticleProposal, build_pso_prompt, parse_llm_proposal
 from llm_pso_nas.llm.social import SocialKnowledgeBase
 from llm_pso_nas.optimizer import LLMPSONASOptimizer
 from llm_pso_nas.proxies import BaseProxyEvaluator, build_proxy_evaluator, register_proxy
@@ -138,21 +138,27 @@ class TestLLMClientAndPrompt(unittest.TestCase):
         typo = target.replace("nor_conv_3x3", "or_conv_3x3")
         reason = 'Keep ",}" and , ] and \\n literal.\r\nSecond line\nThird line'
         raw_reason = json.dumps(reason).replace(r"\r\n", "\r\n").replace(r"\nThird", "\nThird")
-        malformed = (
+        malformed_p1 = (
             '{"particles": [\n'
             f'{{"particle_id": 1, "strategy": "inertia", "direction": "test direction", "new_encoding": "{typo}", "reason": {raw_reason}, }},\n'
+            '], }'
+        )
+        malformed_p0 = (
+            '{"particles": [\n'
             f'{{"particle_id": 0, "strategy": "inertia", "direction": "test direction", "new_encoding": "{good}", "reason": "unchanged"}},\n'
             '], }'
         )
         for template in ("{}", "Answer:\n```json\n{}\n```", "Result: {} End."):
-            response = LLMResponse(content=template.format(malformed))
+            resp1 = LLMResponse(content=template.format(malformed_p1))
+            resp0 = LLMResponse(content=template.format(malformed_p0))
             with self.subTest(template=template), patch.object(
-                opt.llm, "generate", return_value=response
+                opt.llm, "generate", side_effect=[resp0, resp1]
             ) as generate, self.assertLogs("llm_pso_nas", level="WARNING"):
-                proposals = opt._request_batch_proposals(opt.particles, iteration=1, batch_idx=0)
-                generate.assert_called_once()
-                self.assertEqual(proposals[0], ParticleProposal(0, good, "unchanged", strategy="inertia", direction="test direction"))
-                self.assertEqual(proposals[1], ParticleProposal(1, target, reason, strategy="inertia", direction="test direction"))
+                prop0 = opt._request_particle_proposal(opt.particles[0], iteration=1)
+                prop1 = opt._request_particle_proposal(opt.particles[1], iteration=1)
+                self.assertEqual(generate.call_count, 2)
+                self.assertEqual(prop0, ParticleProposal(0, good, "unchanged", strategy="inertia", direction="test direction"))
+                self.assertEqual(prop1, ParticleProposal(1, target, reason, strategy="inertia", direction="test direction"))
 
     def test_ambiguous_operator_preserves_original_edge_and_checks_topology(self) -> None:
         from llm_pso_nas.particle import ArchSnapshot, Particle
@@ -162,15 +168,16 @@ class TestLLMClientAndPrompt(unittest.TestCase):
         target = ops_to_arch_str(["none"] * 5 + ["skip_connect"])
         ambiguous = target.replace("skip_connect", "nor_conv_3x1")
         with self.assertLogs("llm_pso_nas", level="WARNING") as logs:
-            proposals = parse_llm_batch_proposals(
-                json.dumps([{"particle_id": 7, "strategy": "inertia", "direction": "test direction", "new_encoding": ambiguous}]), [particle]
+            prop = parse_llm_proposal(
+                json.dumps([{"particle_id": 7, "strategy": "inertia", "direction": "test direction", "new_encoding": ambiguous}]),
+                particle,
             )
-        self.assertEqual(proposals[7].new_arch, target)
+        self.assertEqual(prop.new_arch, target)
         self.assertIn("restored original", logs.output[0])
         with self.assertRaisesRegex(ValueError, "particle_id=7"):
-            parse_llm_batch_proposals(
+            parse_llm_proposal(
                 json.dumps([{"particle_id": 7, "strategy": "inertia", "direction": "test direction", "new_encoding": ambiguous.replace("~2", "~1")}]),
-                [particle],
+                particle,
             )
 
     def test_request_retries_warn_before_backoff(self) -> None:
@@ -434,7 +441,7 @@ class ScriptedDuplicateLLM(BaseLLMClient):
         self.prompts_seen: list[str] = []
 
     def generate(self, user_prompt: str, system_prompt=None, *, tools=None) -> LLMResponse:
-        if user_prompt.startswith("Your proposals"):
+        if user_prompt.startswith("Your proposal"):
             return self.last_response  # Force a repeated hit even after rewrite.
         self.prompts_seen.append(user_prompt)
         # Extract each particle ID and its pbest encoding (which is guaranteed already queried!)
@@ -489,7 +496,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
                     num_particles=4,
-                    llm_batch_size=2,
                     max_iters=2,
                     warmup_iters=1,
                     early_stop_patience=2,
@@ -512,6 +518,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             # Check all 6 English prompt sections exist and zero Chinese characters leak into prompt
             import re
 
+            self.assertEqual(len(scripted_llm.prompts_seen), 8)  # 4 particles * 2 iterations
             for p_text in scripted_llm.prompts_seen:
                 self.assertIsNone(
                     re.search(r"[\u4e00-\u9fff]", p_text),
@@ -522,34 +529,35 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     "## 2. Search Space Definition",
                     "## 3. Search Strategy Selection",
                     "## 4. Output Format Constraints",
-                    "## 5. Particle Mini-Batch [Particle Encoding, Inertia, Cognitive, Social]",
+                    "## 5. Particle State [Particle Encoding, Inertia, Cognitive, Social]",
                     "## 6. Task",
                 ):
                     self.assertIn(heading, p_text)
                 self.assertNotIn("NAS-Bench-201", p_text)
                 self.assertNotIn("nasbench201", p_text.lower())
 
-            # First round prompts must have empty inertia
-            self.assertIn("None (initial generation).", scripted_llm.prompts_seen[0])
+            # First round prompts (indices 0..3) must have empty inertia
+            for p_text in scripted_llm.prompts_seen[:4]:
+                self.assertIn("None (initial generation).", p_text)
 
             # LLM proposed each original pbest unchanged, then dedup mutated it -> concise 3-encoding inertia!
-            round2_prompt = scripted_llm.prompts_seen[2]
-            self.assertNotIn("Previous LLM Proposal", round2_prompt)
-            self.assertNotIn("[LLM Operator Changes]", round2_prompt)
-            self.assertNotIn("Complete and untruncated architectural modification rationale", round2_prompt)
-            self.assertNotIn("to improve gradient flow.", round2_prompt)
-            self.assertNotIn("[System Deduplication Random Mutation Note]", round2_prompt)
-            self.assertEqual(round2_prompt.count("LLM-Proposed Duplicate Encoding (Forbidden):"), 2)
-            self.assertEqual(round2_prompt.count("Randomly Mutated Current Encoding:"), 2)
-            self.assertEqual(
-                round2_prompt.count("Proxy Performance (LogParamProxy) Comparison: previous ="),
-                2,
-            )
-            for block in round2_prompt.split("### Particle ID: ")[1:]:
-                inertia = block.split("**[Inertia]")[1].split("**[Cognitive]")[0]
-                self.assertIn("Intended Edit (previous -> llm_duplicate):", inertia)
-                self.assertIn("Random Mutation (llm_duplicate -> current):", inertia)
-                self.assertIn("llm_duplicate =", inertia)
+            for round2_prompt in scripted_llm.prompts_seen[4:]:
+                self.assertNotIn("Previous LLM Proposal", round2_prompt)
+                self.assertNotIn("[LLM Operator Changes]", round2_prompt)
+                self.assertNotIn("Complete and untruncated architectural modification rationale", round2_prompt)
+                self.assertNotIn("to improve gradient flow.", round2_prompt)
+                self.assertNotIn("[System Deduplication Random Mutation Note]", round2_prompt)
+                self.assertEqual(round2_prompt.count("LLM-Proposed Duplicate Encoding (Forbidden):"), 1)
+                self.assertEqual(round2_prompt.count("Randomly Mutated Current Encoding:"), 1)
+                self.assertEqual(
+                    round2_prompt.count("Proxy Performance (LogParamProxy) Comparison: previous ="),
+                    1,
+                )
+                for block in round2_prompt.split("### Particle ID: ")[1:]:
+                    inertia = block.split("**[Inertia]")[1].split("**[Cognitive]")[0]
+                    self.assertIn("Intended Edit (previous -> llm_duplicate):", inertia)
+                    self.assertIn("Random Mutation (llm_duplicate -> current):", inertia)
+                    self.assertIn("llm_duplicate =", inertia)
 
             # Verify inertia encoding & 3-encoding metrics consistency on all particles
             for particle in result.final_particles:
@@ -584,7 +592,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
         )
         current = ArchSnapshot(actual, 20.0, 75.0)
         best = ArchSnapshot(original, 10.0, 80.0)
-        prompt = build_pso_batch_prompt([Particle(0, current, best, record)], best)
+        prompt = build_pso_prompt(Particle(0, current, best, record), best)
         inertia, comparisons = prompt.split("**[Inertia]")[1].split("**[Cognitive]")
         expected_dedup = "\n".join([
             f"  - Previous Original Encoding: `{original}`",
@@ -658,8 +666,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 "param_count",
                 "--num-particles",
                 "2",
-                "--llm-batch-size",
-                "2",
                 "--max-iters",
                 "1",
             ]
@@ -713,7 +719,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
                     num_particles=4,
-                    llm_batch_size=4,
                     max_iters=20,
                     enable_early_stopping=True,
                     warmup_iters=3,
@@ -768,7 +773,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
                     num_particles=4,
-                    llm_batch_size=2,
                     max_iters=3,
                     warmup_iters=1,
                     early_stop_patience=2,
@@ -803,7 +807,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar100"),
                 pso=PSOConfig(
                     num_particles=4,
-                    llm_batch_size=4,
                     max_iters=4,
                     enable_early_stopping=False,
                     max_true_queries=None,
@@ -869,14 +872,17 @@ class TestLLMPSOIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = ExperimentConfig(pso=PSOConfig(
                 num_particles=3, max_iters=1, max_true_queries=None,
-                gbest_update_mode="per_iteration", output_dir=tmpdir,
+                output_dir=tmpdir,
             ))
             proxy = FlatProxyEvaluator()  # cache disabled
             bench = MockNASBench201Evaluator()
             opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient())
             with (
                 patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=initial),
-                patch.object(opt, "_request_batch_proposals", return_value=proposals),
+                patch.object(
+                    opt, "_request_particle_proposal",
+                    side_effect=lambda particle, **kw: proposals[particle.particle_id],
+                ),
                 patch.object(proxy, "_compute_score", side_effect=lambda a: scores.get(a, 0.0)) as score,
                 patch.object(bench, "_query_validation_impl", side_effect=lambda a: 95 if a == shared else 80),
             ):
@@ -892,7 +898,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertTrue(third.inertia.was_dedup_mutated)
             self.assertEqual(set(opt.proxy_only_archive), {third.current.arch_str})
 
-    def test_shared_position_sync_across_and_within_batches(self) -> None:
+    def test_shared_position_sync_across_particles_and_iterations(self) -> None:
         initial = [ops_to_arch_str([op] * 6) for op in ("skip_connect", "nor_conv_1x1")]
         low = ops_to_arch_str(["avg_pool_3x3"] * 6)
         shared = ops_to_arch_str(["nor_conv_3x3"] * 6)
@@ -900,41 +906,41 @@ class TestLLMPSOIntegration(unittest.TestCase):
         scores = {initial[0]: 10, initial[1]: 100, low: 5, shared: 50, target: 70}
         values = {initial[0]: 80, initial[1]: 80, shared: 95, target: 85}
 
-        # Particle 1 reaches shared first. Particle 0 validates it in round 2.
-        for size in (1, 2):
-            with self.subTest(batch_size=size), tempfile.TemporaryDirectory() as tmpdir:
-                cfg = ExperimentConfig(pso=PSOConfig(
-                    num_particles=2, llm_batch_size=size, max_iters=2,
-                    max_true_queries=None, output_dir=tmpdir,
-                ))
-                proxy, bench = FlatProxyEvaluator(), MockNASBench201Evaluator()
-                opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient())
-                replies = []
-                for moves in ((low, shared), (shared, target)):
-                    items = [{"particle_id": i, "strategy": "inertia", "direction": "test direction", "new_encoding": a} for i, a in enumerate(moves)]
-                    for start in range(0, 2, size):
-                        replies.append(LLMResponse(json.dumps(items[start:start + size])))
-                with (
-                    patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=initial),
-                    patch.object(proxy, "_compute_score", side_effect=scores.__getitem__),
-                    patch.object(bench, "_query_validation_impl", side_effect=values.__getitem__),
-                    patch.object(opt.llm, "generate", side_effect=replies),
-                ):
-                    result = opt.run()
+        # Particle 1 reaches shared first (unqueried). Particle 0 validates it in round 2
+        # right before Particle 1's round-2 prompt is built.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = ExperimentConfig(pso=PSOConfig(
+                num_particles=2, max_iters=2,
+                max_true_queries=None, output_dir=tmpdir,
+            ))
+            proxy, bench = FlatProxyEvaluator(), MockNASBench201Evaluator()
+            opt = LLMPSONASOptimizer(cfg, proxy, bench, MockLLMClient())
+            replies = [
+                LLMResponse(json.dumps([{"particle_id": 0, "strategy": "inertia", "direction": "test direction", "new_encoding": low}])),
+                LLMResponse(json.dumps([{"particle_id": 1, "strategy": "inertia", "direction": "test direction", "new_encoding": shared}])),
+                LLMResponse(json.dumps([{"particle_id": 0, "strategy": "inertia", "direction": "test direction", "new_encoding": shared}])),
+                LLMResponse(json.dumps([{"particle_id": 1, "strategy": "inertia", "direction": "test direction", "new_encoding": target}])),
+            ]
+            with (
+                patch("llm_pso_nas.optimizer.llm_pso.sample_unique_population", return_value=initial),
+                patch.object(proxy, "_compute_score", side_effect=scores.__getitem__),
+                patch.object(bench, "_query_validation_impl", side_effect=values.__getitem__),
+                patch.object(opt.llm, "generate", side_effect=replies),
+            ):
+                result = opt.run()
 
-                prompt = opt.llm_traces[-1]["prompt"].split("### Particle ID: 1\n")[1]
-                expected = "95.00%" if size == 1 else "Not queried"
-                self.assertIn(f"Current True Performance (Validation Accuracy): {expected}", prompt)
-                self.assertIn(f"previous = 80.00%, current = {expected}", prompt)
-                self.assertIn(f"pbest Encoding: `{shared if size == 1 else initial[1]}`", prompt)
+            prompt = opt.llm_traces[-1]["prompt"].split("### Particle ID: 1\n")[1]
+            self.assertIn("Current True Performance (Validation Accuracy): 95.00%", prompt)
+            self.assertIn("previous = 80.00%, current = 95.00%", prompt)
+            self.assertIn(f"pbest Encoding: `{shared}`", prompt)
 
-                particle = result.final_particles[1]
-                self.assertEqual(particle.pbest.arch_str, shared)
-                self.assertEqual(particle.inertia.prev_true_val_acc, 95)
-                # Only the updated pbest gate (50 instead of 100) admits target.
-                self.assertEqual(particle.current.true_val_acc, 85)
-                self.assertEqual(result.history[1].num_pbest_updates_this_iter, 2)
-                self.assertEqual(bench.total_val_query_calls, 4)
+            particle = result.final_particles[1]
+            self.assertEqual(particle.pbest.arch_str, shared)
+            self.assertEqual(particle.inertia.prev_true_val_acc, 95)
+            # Only the updated pbest gate (50 instead of 100) admits target.
+            self.assertEqual(particle.current.true_val_acc, 85)
+            self.assertEqual(result.history[1].num_pbest_updates_this_iter, 2)
+            self.assertEqual(bench.total_val_query_calls, 4)
 
     def test_sync_inertia_when_current_accuracy_is_already_known(self) -> None:
         from llm_pso_nas.particle import ArchSnapshot, InertiaRecord, Particle
@@ -978,10 +984,11 @@ class TestLLMPSOIntegration(unittest.TestCase):
         from llm_pso_nas.particle import ArchSnapshot, Particle
         from main import _build_arg_parser
 
-        # 1. Default PSOConfig and CLI parser defaults
+        # 1. Default PSOConfig and CLI parser defaults (no mini-batch options)
         default_pso = PSOConfig()
         self.assertEqual(default_pso.num_particles, 10)
-        self.assertEqual(default_pso.llm_batch_size, 2)
+        self.assertFalse(hasattr(default_pso, "llm_batch_size"))
+        self.assertFalse(hasattr(default_pso, "gbest_update_mode"))
         self.assertEqual(default_pso.max_iters, 20)
         self.assertEqual(default_pso.warmup_iters, 12)
         self.assertEqual(default_pso.early_stop_patience, 3)
@@ -990,7 +997,8 @@ class TestLLMPSOIntegration(unittest.TestCase):
         self.assertEqual(cli_defaults.model, LLMConfig.model)
         self.assertEqual(cli_defaults.api_base, LLMConfig.api_base)
         self.assertEqual(cli_defaults.num_particles, 10)
-        self.assertEqual(cli_defaults.llm_batch_size, 2)
+        self.assertFalse(hasattr(cli_defaults, "llm_batch_size"))
+        self.assertFalse(hasattr(cli_defaults, "gbest_update_mode"))
         self.assertEqual(cli_defaults.max_iters, 20)
         self.assertEqual(cli_defaults.warmup_iters, 12)
         self.assertEqual(cli_defaults.patience, 3)
@@ -1004,12 +1012,19 @@ class TestLLMPSOIntegration(unittest.TestCase):
 
         # 2. Prompt Section 3 strategy & Section 4 JSON schema emit "reason" strictly before "new_encoding"
         snap = ArchSnapshot(ops_to_arch_str(["nor_conv_3x3"] * 6), 50.0, 90.0)
-        prompt = build_pso_batch_prompt([Particle(0, snap, snap)], gbest=snap)
+        other_snap = ArchSnapshot(ops_to_arch_str(["skip_connect"] * 6), 30.0, 80.0)
+        prompt_at_pbest = build_pso_prompt(Particle(0, snap, snap), gbest=snap)
+        sec3_at_pbest = prompt_at_pbest.split("## 3. Search Strategy Selection")[1].split("## 4.")[0]
+        self.assertIn("Cognitive disabled (`current == pbest`)", sec3_at_pbest)
+        self.assertIn("Allowed strategies: inertia, social.", prompt_at_pbest)
+
+        prompt = build_pso_prompt(Particle(0, other_snap, snap), gbest=snap)
         section_3 = prompt.split("## 3. Search Strategy Selection")[1].split("## 4.")[0]
-        self.assertIn("Choose exactly one strategy per particle", section_3)
+        self.assertIn("Choose exactly one allowed strategy", section_3)
         self.assertIn("macro direction", section_3)
         self.assertIn("restore pbest exactly", section_3)
         self.assertIn("`query_social`", section_3)
+        self.assertIn("2-4 candidate encodings", section_3)
         section_4 = prompt.split("## 4. Output Format Constraints")[1].split("## 5.")[0]
         self.assertLess(section_4.index('"reason"'), section_4.index('"draft_edges"'))
         self.assertLess(section_4.index('"draft_edges"'), section_4.index('"novelty_witness"'))
@@ -1017,16 +1032,16 @@ class TestLLMPSOIntegration(unittest.TestCase):
         self.assertLess(section_4.index('"strategy"'), section_4.index('"direction"'))
         self.assertLess(section_4.index('"direction"'), section_4.index('"reason"'))
         for ref_label in ("current", "previous", "LLM-Proposed Duplicate Encoding", "pbest",
-                          "gbest", "other drafts", "previously validated cells"):
+                          "gbest", "previously validated cells"):
             self.assertIn(ref_label, section_4)
 
-        mock_resp = MockLLMClient(seed=42).generate(prompt)
+        mock_resp = MockLLMClient(seed=42).generate(prompt_at_pbest)
         self.assertLess(mock_resp.content.index('"reason"'), mock_resp.content.index('"draft_edges"'))
         self.assertLess(mock_resp.content.index('"draft_edges"'), mock_resp.content.index('"novelty_witness"'))
         self.assertLess(mock_resp.content.index('"novelty_witness"'), mock_resp.content.index('"new_encoding"'))
-        parsed = parse_llm_batch_proposals(mock_resp.content, [Particle(0, snap, snap)])
-        self.assertIn(0, parsed)
-        self.assertNotEqual(parsed[0].new_arch, snap.arch_str)
+        parsed = parse_llm_proposal(mock_resp.content, Particle(0, snap, snap))
+        self.assertEqual(parsed.particle_id, 0)
+        self.assertNotEqual(parsed.new_arch, snap.arch_str)
 
     def test_social_1hop_tabu_and_below_gate_proxy_only_three_encoding_feedback(self) -> None:
         from llm_pso_nas.particle import ArchSnapshot, Particle
@@ -1048,7 +1063,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
             cfg = ExperimentConfig(
                 pso=PSOConfig(
                     num_particles=1,
-                    llm_batch_size=1,
                     max_iters=3,
                     enable_early_stopping=False,
                     max_true_queries=100,
@@ -1121,7 +1135,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             "0->3": "skip_connect", "1->3": "nor_conv_3x3", "2->3": "nor_conv_3x3",
         }
         corrected_arch = "|nor_conv_3x3~0|+|nor_conv_1x1~0|nor_conv_3x3~1|+|skip_connect~0|nor_conv_3x3~1|nor_conv_1x1~2|"
-        parsed_override = parse_llm_batch_proposals(
+        parsed_override = parse_llm_proposal(
             json.dumps({
                 "particles": [{
                     "particle_id": 0,
@@ -1131,11 +1145,11 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     "strategy": "inertia", "direction": "test direction", "new_encoding": corrected_arch,
                 }]
             }),
-            [p_dummy],
+            p_dummy,
         )
-        self.assertEqual(parsed_override[0].new_arch, corrected_arch)
+        self.assertEqual(parsed_override.new_arch, corrected_arch)
 
-        parsed_recovered = parse_llm_batch_proposals(
+        parsed_recovered = parse_llm_proposal(
             json.dumps({
                 "particles": [{
                     "particle_id": 0,
@@ -1145,10 +1159,10 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     "strategy": "inertia", "direction": "test direction", "new_encoding": "|truncated_invalid_string|",
                 }]
             }),
-            [p_dummy],
+            p_dummy,
         )
         self.assertEqual(
-            parsed_recovered[0].new_arch,
+            parsed_recovered.new_arch,
             "|nor_conv_3x3~0|+|nor_conv_1x1~0|nor_conv_3x3~1|+|skip_connect~0|nor_conv_3x3~1|nor_conv_3x3~2|",
         )
 
@@ -1267,7 +1281,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
                     num_particles=16,
-                    llm_batch_size=8,
                     max_iters=4,
                     enable_early_stopping=False,
                     max_true_queries=100,
@@ -1291,7 +1304,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
                     num_particles=16,
-                    llm_batch_size=8,
                     max_iters=15,
                     enable_early_stopping=True,
                     warmup_iters=4,
@@ -1312,7 +1324,7 @@ class TestLLMPSOIntegration(unittest.TestCase):
             self.assertIn("early_stopping", res_es_budget.stop_reason)
             self.assertEqual(res_es_budget.total_unique_true_queries, 100)
             self.assertEqual(opt_es.benchmark.total_val_query_calls, 100)
-            self.assertEqual([t["phase"] for t in opt_es.llm_traces], ["propose", "social_repair"] * 12)
+            self.assertEqual([t["phase"] for t in opt_es.llm_traces], ["propose", "social_repair"] * 96)
             last = res_es_budget.history[-1]
             self.assertEqual(last.num_archive_queries_this_iter, 84)
             self.assertEqual(last.total_unique_true_queries, 100)
@@ -1348,7 +1360,6 @@ class TestLLMPSOIntegration(unittest.TestCase):
             cfg = ExperimentConfig(
                 pso=PSOConfig(
                     num_particles=1,
-                    llm_batch_size=1,
                     max_iters=4,
                     enable_early_stopping=False,
                     max_true_queries=100,
@@ -1398,18 +1409,18 @@ class TestLLMPSOIntegration(unittest.TestCase):
         )
         p0 = Particle(particle_id=0, current=snap, pbest=snap, inertia=None)
 
-        p_c10 = build_pso_batch_prompt([p0], gbest=snap, dataset="cifar10", show_nasbench201=False)
+        p_c10 = build_pso_prompt(p0, gbest=snap, dataset="cifar10", show_nasbench201=False)
         self.assertIn("`32x32`", p_c10)
         self.assertIn("`3x32x32`, 10 classes", p_c10)
         self.assertIn("`32x32` (Stage 1), `16x16` (Stage 2), and `8x8` (Stage 3)", p_c10)
         self.assertNotIn("nasbench201", p_c10.lower())
         self.assertNotIn("nas-bench-201", p_c10.lower())
 
-        p_c100 = build_pso_batch_prompt([p0], gbest=snap, dataset="cifar100", show_nasbench201=False)
+        p_c100 = build_pso_prompt(p0, gbest=snap, dataset="cifar100", show_nasbench201=False)
         self.assertIn("`3x32x32`, 100 classes", p_c100)
         self.assertIn("`32x32` (Stage 1), `16x16` (Stage 2), and `8x8` (Stage 3)", p_c100)
 
-        p_img16 = build_pso_batch_prompt([p0], gbest=snap, dataset="ImageNet16-120", show_nasbench201=False)
+        p_img16 = build_pso_prompt(p0, gbest=snap, dataset="ImageNet16-120", show_nasbench201=False)
         self.assertIn("`16x16`", p_img16)
         self.assertIn("`3x16x16`, 120 classes", p_img16)
         self.assertIn("`16x16` (Stage 1), `8x8` (Stage 2), and `4x4` (Stage 3)", p_img16)
@@ -1500,7 +1511,6 @@ class TestPickleCacheBenchmarkEvaluator(unittest.TestCase):
                 ),
                 pso=PSOConfig(
                     num_particles=4,
-                    llm_batch_size=2,
                     max_iters=2,
                     warmup_iters=1,
                     early_stop_patience=2,
@@ -1547,8 +1557,6 @@ class TestMultiSeedRunner(unittest.TestCase):
                 "param_count",
                 "--num-particles",
                 "4",
-                "--llm-batch-size",
-                "2",
                 "--max-iters",
                 "3",
                 "--warmup-iters",
@@ -1690,89 +1698,89 @@ class TestSearchResume(unittest.TestCase):
         return cleaned
 
     def test_mid_iteration_crash_recovery_exact_equivalence(self) -> None:
-        for gbest_mode in ("per_batch", "per_iteration"):
-            with self.subTest(gbest_update_mode=gbest_mode), tempfile.TemporaryDirectory() as tmpdir:
-                base_dir = Path(tmpdir) / "baseline"
-                crash_dir = Path(tmpdir) / "crashed_and_resumed"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_dir = Path(tmpdir) / "baseline"
+            crash_dir = Path(tmpdir) / "crashed_and_resumed"
 
-                def make_cfg(out_dir: Path) -> ExperimentConfig:
-                    return ExperimentConfig(
-                        proxy=ProxyConfig(proxy_name="param_count"),
-                        benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
-                        pso=PSOConfig(
-                            num_particles=6,
-                            llm_batch_size=2,  # 3 mini-batches per iteration
-                            max_iters=4,  # 12 normal batches, plus any pbest follow-ups
-                            warmup_iters=2,
-                            early_stop_patience=5,
-                            gbest_update_mode=gbest_mode,  # type: ignore[arg-type]
-                            seed=2026,
-                            output_dir=str(out_dir),
-                        ),
-                    )
-
-                # 1. Uninterrupted baseline run
-                base_opt = LLMPSONASOptimizer(
-                    cfg=make_cfg(base_dir),
-                    proxy_evaluator=build_proxy_evaluator("param_count"),
-                    benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
-                    llm_client=FaultInjectedMockLLMClient(seed=2026, fail_on_call=None),
+            def make_cfg(out_dir: Path) -> ExperimentConfig:
+                return ExperimentConfig(
+                    proxy=ProxyConfig(proxy_name="param_count"),
+                    benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
+                    pso=PSOConfig(
+                        num_particles=6,
+                        max_iters=4,
+                        warmup_iters=2,
+                        early_stop_patience=5,
+                        seed=2026,
+                        output_dir=str(out_dir),
+                    ),
                 )
-                base_res = base_opt.run()
 
-                # 2. Crash on call #5 -> Iteration 2, Batch 1 (after Iter 1 [3 calls] + Iter 2 Batch 0 [1 call])
-                crashing_llm = FaultInjectedMockLLMClient(seed=2026, fail_on_call=5)
-                crash_opt = LLMPSONASOptimizer(
-                    cfg=make_cfg(crash_dir),
-                    proxy_evaluator=build_proxy_evaluator("param_count"),
-                    benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
-                    llm_client=crashing_llm,
-                )
-                with self.assertRaises(RuntimeError):
-                    crash_opt.run()
+            # 1. Uninterrupted baseline run
+            base_opt = LLMPSONASOptimizer(
+                cfg=make_cfg(base_dir),
+                proxy_evaluator=build_proxy_evaluator("param_count"),
+                benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
+                llm_client=FaultInjectedMockLLMClient(seed=2026, fail_on_call=None),
+            )
+            base_res = base_opt.run()
 
-                ckpt_path = crash_dir / "checkpoint.json"
-                trace_path = crash_dir / "llm_traces.jsonl"
-                self.assertTrue(ckpt_path.is_file())
-                self.assertFalse((crash_dir / "search_result.json").is_file())
-                ckpt_raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
-                self.assertEqual(ckpt_raw["status"], "in_progress")
-                self.assertEqual(ckpt_raw["completed_iterations"], 1)
-                self.assertEqual(ckpt_raw["active_iteration"], 2)
-                self.assertEqual(ckpt_raw["iter_state"]["next_batch_idx"], 1)
-                # 4 successful LLM calls must already be flushed to llm_traces.jsonl
-                self.assertEqual(len(trace_path.read_text(encoding="utf-8").splitlines()), 4)
+            # 2. Crash mid-way through Iteration 2 (after Iter 1 [>=6 calls] + first particles of Iter 2)
+            iter1_calls = sum(1 for t in base_opt.llm_traces if t["iteration"] == 1)
+            fail_call_idx = iter1_calls + 3  # Crash after 2 particles finish in Iteration 2
+            crashing_llm = FaultInjectedMockLLMClient(seed=2026, fail_on_call=fail_call_idx)
+            crash_opt = LLMPSONASOptimizer(
+                cfg=make_cfg(crash_dir),
+                proxy_evaluator=build_proxy_evaluator("param_count"),
+                benchmark_evaluator=MockNASBench201Evaluator(dataset="cifar10"),
+                llm_client=crashing_llm,
+            )
+            with self.assertRaises(RuntimeError):
+                crash_opt.run()
 
-                # 3. Resume from checkpoint in a brand-new optimizer instance
-                resumed_llm = FaultInjectedMockLLMClient(seed=99999, fail_on_call=None)
-                resumed_bench = MockNASBench201Evaluator(dataset="cifar10")
-                resumed_opt = LLMPSONASOptimizer(
-                    cfg=make_cfg(crash_dir),
-                    proxy_evaluator=build_proxy_evaluator("param_count"),
-                    benchmark_evaluator=resumed_bench,
-                    llm_client=resumed_llm,
-                )
-                resumed_res = resumed_opt.run(resume=True)
+            ckpt_path = crash_dir / "checkpoint.json"
+            trace_path = crash_dir / "llm_traces.jsonl"
+            self.assertTrue(ckpt_path.is_file())
+            self.assertFalse((crash_dir / "search_result.json").is_file())
+            ckpt_raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(ckpt_raw["status"], "in_progress")
+            self.assertEqual(ckpt_raw["completed_iterations"], 1)
+            self.assertEqual(ckpt_raw["active_iteration"], 2)
+            self.assertGreater(len(ckpt_raw["iter_state"]["processed_particle_ids"]), 0)
+            self.assertLess(len(ckpt_raw["iter_state"]["processed_particle_ids"]), 6)
+            self.assertNotIn("next_batch_idx", ckpt_raw["iter_state"])
+            flushed_before_crash = len(trace_path.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(flushed_before_crash, fail_call_idx - 1)
 
-                # Resume only the outstanding batches and their single-particle follow-ups.
-                phases = [t["phase"] for t in base_opt.llm_traces]
-                self.assertEqual(phases.count("propose"), 12)
-                self.assertEqual(phases.count("after_restore"), 2)
-                self.assertEqual(resumed_llm.call_count, len(phases) - 4)
-                self.assertEqual([t["phase"] for t in resumed_opt.llm_traces], phases)
-                self.assertEqual([t["tool_rounds"] for t in resumed_opt.llm_traces],
-                                 [t["tool_rounds"] for t in base_opt.llm_traces])
-                self.assertEqual(len(trace_path.read_text(encoding="utf-8").splitlines()), len(phases))
-                self.assertEqual(
-                    self._strip_elapsed(resumed_res.to_dict()),
-                    self._strip_elapsed(base_res.to_dict()),
-                )
-                self.assertEqual(
-                    resumed_bench.queried_val_archive,
-                    base_opt.benchmark.queried_val_archive,
-                )
-                final_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
-                self.assertEqual(final_ckpt["status"], "completed")
+            # 3. Resume from checkpoint in a brand-new optimizer instance
+            resumed_llm = FaultInjectedMockLLMClient(seed=99999, fail_on_call=None)
+            resumed_bench = MockNASBench201Evaluator(dataset="cifar10")
+            resumed_opt = LLMPSONASOptimizer(
+                cfg=make_cfg(crash_dir),
+                proxy_evaluator=build_proxy_evaluator("param_count"),
+                benchmark_evaluator=resumed_bench,
+                llm_client=resumed_llm,
+            )
+            resumed_res = resumed_opt.run(resume=True)
+
+            # Resume only the remaining particles and iterations.
+            phases = [t["phase"] for t in base_opt.llm_traces]
+            self.assertGreaterEqual(phases.count("propose"), 24)
+            self.assertEqual(resumed_llm.call_count, len(phases) - flushed_before_crash)
+            self.assertEqual([t["phase"] for t in resumed_opt.llm_traces], phases)
+            self.assertEqual([t["tool_rounds"] for t in resumed_opt.llm_traces],
+                             [t["tool_rounds"] for t in base_opt.llm_traces])
+            self.assertEqual(len(trace_path.read_text(encoding="utf-8").splitlines()), len(phases))
+            self.assertEqual(
+                self._strip_elapsed(resumed_res.to_dict()),
+                self._strip_elapsed(base_res.to_dict()),
+            )
+            self.assertEqual(
+                resumed_bench.queried_val_archive,
+                base_opt.benchmark.queried_val_archive,
+            )
+            final_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_ckpt["status"], "completed")
 
     def test_resume_from_legacy_search_result_and_extend_iters_or_patience(self) -> None:
         import contextlib
@@ -1793,8 +1801,6 @@ class TestSearchResume(unittest.TestCase):
                         "cifar100",
                         "--num-particles",
                         "4",
-                        "--llm-batch-size",
-                        "2",
                         "--max-iters",
                         "2",
                         "--no-early-stop",
@@ -1807,10 +1813,10 @@ class TestSearchResume(unittest.TestCase):
             self.assertEqual(rc1, 0)
             (legacy_dir / "checkpoint.json").unlink()
             self.assertFalse((legacy_dir / "checkpoint.json").exists())
-            self.assertEqual(
-                len((legacy_dir / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()),
-                4,
+            initial_trace_count = len(
+                (legacy_dir / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()
             )
+            self.assertGreaterEqual(initial_trace_count, 8)
 
             # Resume from legacy_dir (only search_result.json + llm_traces.jsonl) to max_iters=5
             # without repeating --dataset, --proxy, --num-particles, or --seed
@@ -1837,10 +1843,9 @@ class TestSearchResume(unittest.TestCase):
                 [h["iteration"] for h in ext_payload["result"]["history"]],
                 [1, 2, 3, 4, 5],
             )
-            # 4 original traces + 3*2 new traces = 10 lines
-            self.assertEqual(
+            self.assertGreaterEqual(
                 len((extended_dir / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()),
-                10,
+                initial_trace_count + 12,
             )
             # Original directory remained untouched at 2 iterations
             orig_payload = json.loads(
@@ -1855,7 +1860,6 @@ class TestSearchResume(unittest.TestCase):
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
                     num_particles=4,
-                    llm_batch_size=4,
                     max_iters=20,
                     enable_early_stopping=True,
                     warmup_iters=2,
@@ -1887,12 +1891,11 @@ class TestSearchResume(unittest.TestCase):
             self.assertEqual(len(llm_noop.prompts_seen), 0)
             self.assertEqual(res_noop.total_iterations_run, 4)
 
-            # Resume with increased patience=4 -> runs iterations 5 and 6 (2 LLM calls) then stops at 6
+            # Resume with increased patience=4 -> runs iterations 5 and 6 (4*2 = 8 particle calls) then stops at 6
             es_cfg_more = ExperimentConfig(
                 benchmark=BenchmarkConfig(backend="mock", dataset="cifar10"),
                 pso=PSOConfig(
                     num_particles=4,
-                    llm_batch_size=4,
                     max_iters=20,
                     enable_early_stopping=True,
                     warmup_iters=2,
@@ -1912,7 +1915,7 @@ class TestSearchResume(unittest.TestCase):
                 llm_client=llm_more,
             )
             res_more = opt_more.run(resume=True)
-            self.assertEqual(len(llm_more.prompts_seen), 2)
+            self.assertEqual(len(llm_more.prompts_seen), 8)
             self.assertEqual(res_more.total_iterations_run, 6)
 
     def test_multi_seed_cli_resume_after_mid_seed_crash_and_seed_expansion(self) -> None:
@@ -1929,8 +1932,6 @@ class TestSearchResume(unittest.TestCase):
                 "param_count",
                 "--num-particles",
                 "4",
-                "--llm-batch-size",
-                "2",
                 "--max-iters",
                 "3",
                 "--warmup-iters",
@@ -1948,15 +1949,17 @@ class TestSearchResume(unittest.TestCase):
                     0,
                 )
 
-            # Crash during Run 2 (seed=201), Iteration 2, Batch 1 -> overall 9th MockLLMClient.generate call
-            # (Seed 200 takes 3 iters * 2 batches = 6 calls; Seed 201 Iter 1 = 2 calls, Iter 2 Batch 0 = 1 call -> call #10 fails)
+            seed_200_calls = len(
+                (ref_dir / "seed_200" / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()
+            )
+            crash_target_call = seed_200_calls + 6  # Crash mid-way through Run 2 (seed=201)
             orig_generate = MockLLMClient.generate
             call_counter = {"n": 0}
 
             def flaky_generate(self_client, user_prompt: str, system_prompt=None, *, tools=None):
                 call_counter["n"] += 1
-                if call_counter["n"] == 10:
-                    raise RuntimeError("Simulated mid-seed crash on call #10")
+                if call_counter["n"] == crash_target_call:
+                    raise RuntimeError(f"Simulated mid-seed crash on call #{crash_target_call}")
                 return orig_generate(self_client, user_prompt, system_prompt, tools=tools)
 
             with patch.object(MockLLMClient, "generate", flaky_generate):
@@ -1980,12 +1983,11 @@ class TestSearchResume(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(cli_main(["--resume", str(res_dir)]), 0)
 
-            # Seed 200 must have taken 0 calls; Seed 201 remaining 3 calls + Seed 202 6 calls = 9 calls
             ref_total_traces = sum(
                 len((ref_dir / f"seed_{s}" / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines())
                 for s in (200, 201, 202)
             )
-            self.assertEqual(9 + resumed_calls["n"], ref_total_traces)
+            self.assertEqual((crash_target_call - 1) + resumed_calls["n"], ref_total_traces)
 
             ref_sum = json.loads((ref_dir / "multi_seed_summary.json").read_text(encoding="utf-8"))
             res_sum = json.loads((res_dir / "multi_seed_summary.json").read_text(encoding="utf-8"))
@@ -2038,8 +2040,6 @@ class TestSearchResume(unittest.TestCase):
                         "--proxy",
                         "param_count",
                         "--num-particles",
-                        "4",
-                        "--llm-batch-size",
                         "4",
                         "--max-iters",
                         "1",

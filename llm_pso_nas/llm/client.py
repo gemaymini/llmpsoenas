@@ -472,15 +472,28 @@ class MockLLMClient(BaseLLMClient):
             return self._propose(user_prompt, {}, {}, None)
         return tools.run(user_prompt, system_prompt, self._mock_turn)
 
-    @staticmethod
-    def _strategy(prompt: str, pid: int, block: str) -> str:
+    @classmethod
+    def _strategy(cls, prompt: str, pid: int, block: str) -> str:
         """Deterministic offline policy. The real model makes its own choice."""
         progress = re.search(r"Iteration `(\d+)/", prompt)
         iteration = int(progress[1]) if progress else 1
+        curr_arch = cls._extract_arch(r"Current Encoding\*\*:\s*`([^`]+)`", block)
+        pbest_arch = cls._extract_arch(r"pbest Encoding:\s*`([^`]+)`", block)
+        allowed_match = re.search(r"Allowed strategies:\s*([^\n.]+)", prompt)
+        allowed = {
+            s.strip() for s in allowed_match[1].split(",")
+        } if allowed_match else {"inertia", "cognitive", "social"}
         validation = re.search(r"Comparison: pbest = ([\d.]+)%, current = ([\d.]+)%", block)
-        if validation and float(validation[1]) > float(validation[2]) and "cognitive:" in prompt:
+        if (
+            "cognitive" in allowed
+            and curr_arch is not None
+            and pbest_arch is not None
+            and curr_arch != pbest_arch
+            and validation
+            and float(validation[1]) > float(validation[2])
+        ):
             return "cognitive"
-        if "social:" in prompt and (pid + iteration) % 2:
+        if "social" in allowed and "social:" in prompt and (pid + iteration) % 2:
             return "social"
         return "inertia"
 
@@ -496,11 +509,17 @@ class MockLLMClient(BaseLLMClient):
                 "function": {"name": name, "arguments": json.dumps(args)},
             })
 
-        results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
-        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in options["tools"]}
-        if "query_distribution" in schemas:
-            return self._relocation_turn(schemas, results, request, calls)
-        if not results and options["tool_choice"] == "auto":
+        decoder = json.JSONDecoder()
+        results = [decoder.raw_decode(m["content"].lstrip())[0] for m in messages if m["role"] == "tool"]
+        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in options.get("tools", ())}
+        tool_enabled = bool(schemas) and options.get("tool_choice") == "auto"
+        if (
+            "query_distribution" in schemas
+            or prompt.startswith("Relocate particle ")
+            or any("edge_statistics" in r for r in results)
+        ):
+            return self._relocation_turn(prompt, schemas, results, request, calls, tool_enabled)
+        if not results and tool_enabled:
             schema = schemas["query_social"]
             count = min(2, schema["properties"]["high_count"]["maximum"])
             for match in self._PARTICLE_BLOCK_RE.finditer(prompt):
@@ -530,12 +549,12 @@ class MockLLMClient(BaseLLMClient):
         # Keep the draft across tool turns, revising it only if a check failed.
         prior = next((m for m in reversed(messages) if m["role"] == "assistant"), None)
         if prior and prior.get("content") and messages[-1]["role"] == "tool":
-            checked = [r for r in results if "checks" in r][-len(ids):]
+            checked = [r for r in results if "checks" in r][-max(1, len(ids)):]
             if checked and not any(c["blocked"] for r in checked for c in r["checks"]):
                 return LLMResponse(content=prior["content"])
 
         draft = self._propose(prompt, examples, blocked, gbest)
-        if options["tool_choice"] == "auto":
+        if tool_enabled:
             for item in json.loads(draft.content)["particles"]:
                 if item["novelty_witness"] == "restore pbest":
                     continue
@@ -544,12 +563,20 @@ class MockLLMClient(BaseLLMClient):
         return draft
 
     @staticmethod
-    def _relocation_turn(schemas: dict, results: list, request, calls: list) -> LLMResponse:
+    def _relocation_turn(
+        prompt: str, schemas: dict, results: list, request, calls: list, tool_enabled: bool = True,
+    ) -> LLMResponse:
         """Offline policy using only the same native tool observations as the real model."""
-        props = schemas["query_social"]["properties"]
-        pid = props["particle_id"]["enum"][0]
-        if not results:
-            n = min(2, props["high_count"]["maximum"])
+        if "query_social" in schemas:
+            props = schemas["query_social"]["properties"]
+            pid = props["particle_id"]["enum"][0]
+            max_high = props["high_count"]["maximum"]
+        else:
+            m = re.search(r"Relocate particle (\d+)", prompt)
+            pid = int(m[1]) if m else int(results[0]["particle_id"])
+            max_high = 2
+        if not results and tool_enabled:
+            n = min(2, max_high)
             request("query_distribution", particle_id=pid)
             request("query_social", particle_id=pid, high_count=n, low_count=n, order="performance")
             return LLMResponse(content="", tool_calls=calls)
@@ -559,14 +586,14 @@ class MockLLMClient(BaseLLMClient):
         # Test an underrepresented input filter or residual shortcut, and compare
         # with unconstrained candidates from other unexplored regions.
         candidates = [c for r in results for c in r.get("candidates", [])]
-        if not candidates:
+        if not candidates and tool_enabled:
             motifs = [("0->1", "nor_conv_3x3"), ("0->2", "nor_conv_3x3"), ("0->3", "skip_connect")]
             edge, op = min(motifs, key=lambda m: (stats[m[0]][m[1]]["swarm"], -stats[m[0]][m[1]]["lift_pp"]))
             request("find_unexplored", particle_id=pid, edge=edge, operator=op, count=3)
             request("find_unexplored", particle_id=pid, edge=edge, operator="any", count=3)
             return LLMResponse(content="", tool_calls=calls)
         checks = [c for r in results for c in r.get("checks", [])]
-        if not checks:
+        if not checks and tool_enabled:
             drafts = list(dict.fromkeys(c["encoding"] for c in candidates))
             request("check_encodings", particle_id=pid, encodings=drafts)
             return LLMResponse(content="", tool_calls=calls)
@@ -640,7 +667,13 @@ class MockLLMClient(BaseLLMClient):
                 protected = self.rng.choice(different)
                 new_ops[protected] = pbest_ops[protected]
                 restore = new_ops == list(pbest_ops)
-                direction = "Recover effective pathways after validation declined."
+                if restore:
+                    direction = (
+                        f"Lock in pbest operator `{pbest_ops[protected]}` on ({EDGE_NAMES[protected]}) "
+                        "(prior change degraded validation), and depart from pbest next by tuning mid/late convolutional branches."
+                    )
+                else:
+                    direction = "Recover effective pbest pathways while refining remaining branches."
                 reasons.append(f"Validation fell. Restore the personal-best operator on {EDGE_NAMES[protected]}")
             elif strategy == "social":
                 def contrast(i: int, op: str) -> float:

@@ -19,12 +19,16 @@ from ..config import ExperimentConfig, PSOConfig
 from ..llm.client import BaseLLMClient, MockLLMClient
 from ..llm.prompt import (
     ParticleProposal,
-    build_pso_batch_prompt,
-    parse_llm_batch_proposals,
+    build_pso_prompt,
+    parse_llm_proposal,
 )
 from ..llm.relocation import RelocationKnowledgeBase, hamming_distance, relocation_prompt
 from ..llm.social import SocialKnowledgeBase
-from ..llm.tool_calling import ToolSession
+from ..llm.tool_calling import (
+    PROPOSE_MAX_TOOL_ROUNDS,
+    RETRY_EXTRA_TOOL_ROUNDS,
+    ToolSession,
+)
 from ..proxies.base import BaseProxyEvaluator
 from ..search_space.nasbench201 import (
     EDGES,
@@ -303,16 +307,13 @@ class _LoadedResumeState:
     source_path: Path
     completed_iterations: int
     active_iteration: Optional[int] = None
-    next_batch_idx: int = 0
     processed_particle_ids: Set[int] = field(default_factory=set)
-    batch_size_at_checkpoint: Optional[int] = None
     prev_gbest_val: Optional[float] = None
     queries_before_iter: Optional[int] = None
     num_queries_iter: int = 0
     num_prob_queries_iter: int = 0
     num_dedup_iter: int = 0
     num_pbest_updates_iter: int = 0
-    pending_gbest_candidates: List[ArchSnapshot] = field(default_factory=list)
     iter_elapsed_offset_sec: float = 0.0
     cumulative_elapsed_sec: float = 0.0
     previous_stop_reason: Optional[str] = None
@@ -325,8 +326,8 @@ class LLMPSONASOptimizer:
       1. Randomly initialize N distinct particles.
       2. Compute proxy score (Zen-Score) and query true validation performance for all N
          initial particles. Initialize pbest and gbest. Set initial inertia to None (empty).
-      3. Partition N particles into mini-batches for LLM optimization using the 6-part dynamic
-         prompt framework:
+      3. Optimize each of the N particles individually (one LLM request per particle) using
+         the 6-part dynamic prompt framework:
          a) Select high/low examples from the local validation archive, propose edits and
             allow one targeted rewrite for proposals already in that archive.
          b) Deduplicate: if a proposed encoding has already had its true validation performance
@@ -589,7 +590,6 @@ class LLMPSONASOptimizer:
         particle: Particle,
         arch: str,
         score: float,
-        pending_gbest: List[ArchSnapshot],
     ) -> tuple[ArchSnapshot, bool, bool]:
         """Use the same budget, query gate and best updates for search and LLM relocations."""
         assert self.gbest is not None
@@ -604,9 +604,7 @@ class LLMPSONASOptimizer:
         improves = self._is_true_better(snap, particle.pbest)
         if improves:
             particle.pbest = dataclasses.replace(snap)
-        if self.cfg.pso.gbest_update_mode == "per_iteration":
-            pending_gbest.append(snap)
-        elif self._is_true_better(snap, self.gbest):
+        if self._is_true_better(snap, self.gbest):
             self.gbest = dataclasses.replace(snap)
         return snap, probabilistic, improves
 
@@ -615,12 +613,18 @@ class LLMPSONASOptimizer:
     ) -> Optional[ParticleProposal]:
         """Require a model-selected social move. Never substitute a random cell."""
         assert self.gbest is not None
-        tools = ToolSession(knowledge)
-        prompt = relocation_prompt(particle, self.gbest, knowledge.radius, self.cfg.benchmark.dataset)
+        tools = ToolSession(knowledge, max_rounds=PROPOSE_MAX_TOOL_ROUNDS)
+        base_prompt = relocation_prompt(particle, self.gbest, knowledge.radius, self.cfg.benchmark.dataset)
+        prompt = base_prompt
+        last_raw = ""
         for attempt in (1, 2):
-            raw = self._call_llm(prompt, "relocate", [particle], iteration, -1, tools, attempt)
+            if attempt > 1:
+                tools.prepare_retry(last_raw, extra_rounds=RETRY_EXTRA_TOOL_ROUNDS)
+                prefix = "" if tools.has_history else base_prompt + "\n"
+                prompt = f"{prefix}{prompt}"
+            last_raw = self._call_llm(prompt, "relocate", particle, iteration, tools, attempt)
             try:
-                move = parse_llm_batch_proposals(raw, [particle], require_reason=True)[particle.particle_id]
+                move = parse_llm_proposal(last_raw, particle, require_reason=True)
                 knowledge.validate(move)
                 return move
             except (ValueError, TypeError, OverflowError) as err:
@@ -628,7 +632,7 @@ class LLMPSONASOptimizer:
                 prompt = f"{err}. Correct this relocation using the original JSON format."
         return None
 
-    def _relieve_crowding(self, pending_gbest: List[ArchSnapshot]) -> List[Dict[str, Any]]:
+    def _relieve_crowding(self) -> List[Dict[str, Any]]:
         """Sample without replacement, weighting by excess membership in crowded neighborhoods."""
         capacity = self.cfg.pso.crowding_capacity
         radius = self.cfg.pso.crowding_radius
@@ -682,7 +686,7 @@ class LLMPSONASOptimizer:
             old = particle.current.arch_str
             score = self.proxy.evaluate(arch)
             self.evaluated_proxy_archive[arch] = score
-            snap, probabilistic, improves = self._evaluate_move(particle, arch, score, pending_gbest)
+            snap, probabilistic, improves = self._evaluate_move(particle, arch, score)
             particle.current = snap
             particle.inertia = None
             records.append({
@@ -761,19 +765,18 @@ class LLMPSONASOptimizer:
         )
 
     def _call_llm(
-        self, prompt: str, phase: str, particles: Sequence[Particle], iteration: int,
-        batch_idx: int, tools: Optional[ToolSession], attempt: int = 1,
+        self, prompt: str, phase: str, particle: Particle, iteration: int,
+        tools: Optional[ToolSession], attempt: int = 1,
     ) -> str:
         start = len(tools.events) if tools else 0
         response = self.llm.generate(user_prompt=prompt, tools=tools)
         if self.save_llm_traces:
             self._record_llm_trace({
                 "iteration": iteration,
-                "batch_idx": batch_idx,
+                "particle_id": particle.particle_id,
                 "phase": phase,
                 "tool_rounds": tools.events[start:] if tools else [],
                 "attempt": attempt,
-                "particle_ids": [p.particle_id for p in particles],
                 "prompt": prompt,
                 "response_content": response.content,
                 "reasoning_content": response.reasoning_content,
@@ -782,42 +785,41 @@ class LLMPSONASOptimizer:
             })
         return response.content
 
-    def _request_batch_proposals(
+    def _request_particle_proposal(
         self,
-        mini_batch: List[Particle],
+        particle: Particle,
         iteration: int,
-        batch_idx: int,
         max_parse_attempts: int = 2,
         *,
         after_restore: bool = False,
-    ) -> Dict[int, ParticleProposal]:
-        """Allow model-initiated lookups, then repair validated duplicates once."""
+    ) -> ParticleProposal:
+        """Request one LLM proposal for `particle` with bounded tool lookups and duplicate repair."""
         gbest = self.gbest
         assert gbest is not None
         queried = self.benchmark.queried_val_archive
         tools = None
         if self.cfg.pso.social_max_per_group:
-            tools = ToolSession(SocialKnowledgeBase(
-                queried, self.evaluated_proxy_archive, mini_batch, gbest,
-                self.cfg.pso.social_max_per_group, self._passes_proxy_gate_threshold,
-            ))
+            tools = ToolSession(
+                SocialKnowledgeBase(
+                    queried, self.evaluated_proxy_archive, [particle], gbest,
+                    self.cfg.pso.social_max_per_group, self._passes_proxy_gate_threshold,
+                ),
+                max_rounds=PROPOSE_MAX_TOOL_ROUNDS,
+            )
 
-        def parse(raw: str, particles: Sequence[Particle]) -> Dict[int, ParticleProposal]:
-            moves = parse_llm_batch_proposals(raw, particles)
-            for pid, move in moves.items():
-                if after_restore and move.strategy == "cognitive":
-                    raise ValueError("After restoration, choose inertia or social only")
-                if move.strategy == "social" and (
-                    tools is None or not tools.knowledge.has_social_evidence(pid)
-                ):
-                    raise ValueError(
-                        f"Social for particle {pid} needs query_social results for each available "
-                        "group. Read the missing samples or choose another allowed strategy."
-                    )
-            return moves
+        def parse(raw: str) -> ParticleProposal:
+            move = parse_llm_proposal(raw, particle, after_restore=after_restore)
+            if move.strategy == "social" and (
+                tools is None or not tools.knowledge.has_social_evidence(particle.particle_id)
+            ):
+                raise ValueError(
+                    f"Social for particle {particle.particle_id} needs query_social results for each "
+                    "available group. Read the missing samples or choose another allowed strategy."
+                )
+            return move
 
-        prompt = build_pso_batch_prompt(
-            batch_particles=mini_batch,
+        prompt = build_pso_prompt(
+            particle=particle,
             gbest=gbest,
             proxy_name=self.proxy.name,
             proxy_higher_is_better=self.proxy.higher_is_better,
@@ -834,87 +836,78 @@ class LLMPSONASOptimizer:
         for attempt in range(1, max_parse_attempts + 1):
             request = prompt
             if attempt > 1:
-                prefix = "" if tools and tools.messages else prompt + "\n"
-                request = f"{prefix}Invalid proposal. {last_parse_err}. Correct the original batch JSON."
+                if tools is not None:
+                    tools.prepare_retry(last_raw_content, extra_rounds=RETRY_EXTRA_TOOL_ROUNDS)
+                prefix = "" if (tools is not None and tools.has_history) else prompt + "\n"
+                request = f"{prefix}Invalid proposal. {last_parse_err}. Correct the proposal JSON."
             phase = "after_restore" if after_restore else "propose"
             last_raw_content = self._call_llm(
-                request, phase, mini_batch, iteration, batch_idx, tools, attempt,
+                request, phase, particle, iteration, tools, attempt,
             )
             try:
-                proposals = parse(last_raw_content, mini_batch)
+                proposal = parse(last_raw_content)
             except (ValueError, TypeError, OverflowError) as err:
                 last_parse_err = err
                 logger.warning(
-                    "Iter %d batch %d LLM output parse failed (attempt %d/%d): %s",
-                    iteration, batch_idx, attempt, max_parse_attempts, err,
+                    "Iter %d P%d LLM output parse failed (attempt %d/%d): %s",
+                    iteration, particle.particle_id, attempt, max_parse_attempts, err,
                 )
                 continue
 
-            # Check the entire archive even when the model skipped the novelty tool.
-            # Leave valid peers untouched. _resolve_proposal still enforces the live
-            # archive and gate-specific proxy-only policy as each particle moves.
-            hits = [
-                p for p in mini_batch
-                if proposals[p.particle_id].new_arch in queried
-                and not proposals[p.particle_id].restores(p)
-            ]
-            if hits and tools is not None and not after_restore:
-                rejected = [p.particle_id for p in hits]
-                reserved = {
-                    proposals[p.particle_id].new_arch for p in mini_batch
-                    if p.particle_id not in rejected
-                }
-                # The assistant's own previous drafts are already in this session.
+            if (
+                proposal.new_arch in queried
+                and not proposal.restores(particle)
+                and tools is not None
+                and not after_restore
+            ):
+                tools.add_quota(RETRY_EXTRA_TOOL_ROUNDS)
                 feedback = (
-                    f"Your proposals for particle IDs {rejected} already have validation results. "
-                    "Rewrite only those IDs. Keep the other proposals reserved. "
-                    "Use check_encodings if available and return the same final JSON schema."
+                    f"Your proposal `{proposal.new_arch}` for particle ID {particle.particle_id} "
+                    "already has validation results. Rewrite it to an unqueried connected encoding. "
+                    "Batch 2-4 candidate encodings in `check_encodings` and return the same final JSON schema."
                 )
-                raw = self._call_llm(feedback, "social_repair", hits, iteration, batch_idx, tools)
+                raw = self._call_llm(feedback, "social_repair", particle, iteration, tools)
                 try:
-                    repairs = parse(raw, hits)
+                    revised = parse(raw)
                 except (ValueError, TypeError, OverflowError):
-                    logger.warning("Invalid repair, retaining original hits for deduplication")
+                    logger.warning(
+                        "Invalid repair for P%d, retaining original hit for deduplication",
+                        particle.particle_id,
+                    )
                 else:
-                    for p in hits:
-                        revised = repairs[p.particle_id]
-                        arch = revised.new_arch
-                        if arch in reserved or arch in queried or arch == p.current.arch_str:
-                            continue
-                        if not has_active_path(arch):
-                            continue
-                        proposals[p.particle_id] = revised
-                        reserved.add(arch)
+                    arch = revised.new_arch
+                    if (
+                        arch not in queried
+                        and arch != particle.current.arch_str
+                        and has_active_path(arch)
+                    ):
+                        proposal = revised
                 logger.info(
-                    "Iter %d batch %d social archive hits=%d repaired=%d",
-                    iteration, batch_idx, len(hits),
-                    sum(proposals[p.particle_id].new_arch not in queried for p in hits),
+                    "Iter %d P%d social archive hit=1 repaired=%d",
+                    iteration, particle.particle_id, int(proposal.new_arch not in queried),
                 )
-            return proposals
+            return proposal
 
         # Graceful fallback if LLM still emitted malformed JSON after retries
         logger.error(
-            "Iter %d batch %d falling back to single-edge exploratory mutation due to parse error: %s\nRaw excerpt: %s",
+            "Iter %d P%d falling back to single-edge exploratory mutation due to parse error: %s\nRaw excerpt: %s",
             iteration,
-            batch_idx,
+            particle.particle_id,
             last_parse_err,
             last_raw_content[:300],
         )
-        fallback_proposals: Dict[int, ParticleProposal] = {}
-        for p in mini_batch:
-            ops = list(arch_str_to_ops(p.current.arch_str))
-            edge_idx = self.rng.randrange(6)
-            alt_ops = [op for op in NAS_BENCH_201_OPS if op != ops[edge_idx]]
-            ops[edge_idx] = self.rng.choice(alt_ops)
-            cand_arch = ops_to_arch_str(ops)
-            fallback_proposals[p.particle_id] = ParticleProposal(
-                particle_id=p.particle_id,
-                new_arch=cand_arch,
-                reason="",
-                is_fallback=True,
-                strategy="fallback",
-            )
-        return fallback_proposals
+        ops = list(arch_str_to_ops(particle.current.arch_str))
+        edge_idx = self.rng.randrange(6)
+        alt_ops = [op for op in NAS_BENCH_201_OPS if op != ops[edge_idx]]
+        ops[edge_idx] = self.rng.choice(alt_ops)
+        cand_arch = ops_to_arch_str(ops)
+        return ParticleProposal(
+            particle_id=particle.particle_id,
+            new_arch=cand_arch,
+            reason="",
+            is_fallback=True,
+            strategy="fallback",
+        )
 
     def _budget_reached(self) -> bool:
         limit = self.cfg.pso.max_true_queries
@@ -1110,8 +1103,7 @@ class LLMPSONASOptimizer:
                 scores[arch] = self.proxy.evaluate(arch)
             return scores[arch]
 
-        for snapshot in [self.gbest, *rstate.pending_gbest_candidates]:
-            snapshot.proxy_score = score_for(snapshot.arch_str)
+        self.gbest.proxy_score = score_for(self.gbest.arch_str)
         for particle in self.particles:
             particle.current.proxy_score = score_for(particle.current.arch_str)
             particle.pbest.proxy_score = score_for(particle.pbest.arch_str)
@@ -1249,15 +1241,9 @@ class LLMPSONASOptimizer:
                 source_path=source_path,
                 completed_iterations=completed_iters,
                 active_iteration=active_iter,
-                next_batch_idx=int(iter_state.get("next_batch_idx", 0)),
                 processed_particle_ids={
                     int(pid) for pid in iter_state.get("processed_particle_ids", [])
                 },
-                batch_size_at_checkpoint=(
-                    int(iter_state["batch_size_at_checkpoint"])
-                    if iter_state.get("batch_size_at_checkpoint") is not None
-                    else None
-                ),
                 prev_gbest_val=(
                     float(iter_state["prev_gbest_val"])
                     if iter_state.get("prev_gbest_val") is not None
@@ -1272,10 +1258,6 @@ class LLMPSONASOptimizer:
                 num_prob_queries_iter=int(iter_state.get("num_prob_queries_iter", 0)),
                 num_dedup_iter=int(iter_state.get("num_dedup_iter", 0)),
                 num_pbest_updates_iter=int(iter_state.get("num_pbest_updates_iter", 0)),
-                pending_gbest_candidates=[
-                    ArchSnapshot.from_dict(c)
-                    for c in iter_state.get("pending_gbest_candidates", [])
-                ],
                 iter_elapsed_offset_sec=float(iter_state.get("elapsed_sec", 0.0)),
                 cumulative_elapsed_sec=cumulative_elapsed,
                 previous_stop_reason=raw.get("stop_reason"),
@@ -1386,7 +1368,6 @@ class LLMPSONASOptimizer:
         if resume_from is not None:
             resume = True
 
-        batch_size = max(1, self.cfg.pso.llm_batch_size)
         rstate: Optional[_LoadedResumeState] = None
 
         if resume:
@@ -1404,11 +1385,12 @@ class LLMPSONASOptimizer:
                 start_iteration = rstate.active_iteration
                 stop_reason = f"reached_max_iters ({self.cfg.pso.max_iters})"
                 logger.info(
-                    "Resuming mid-iteration from %s | iter=%d (next_batch=%d) | "
+                    "Resuming mid-iteration from %s | iter=%d (completed_particles=%d/%d) | "
                     "unique_queries=%d | gbest_val_acc=%.2f%%",
                     rstate.source_path,
                     rstate.active_iteration,
-                    rstate.next_batch_idx,
+                    len(rstate.processed_particle_ids),
+                    len(self.particles),
                     self.benchmark.num_unique_queries,
                     self.gbest.true_val_acc,
                 )
@@ -1473,11 +1455,6 @@ class LLMPSONASOptimizer:
                 break
 
             iter_t0 = time.monotonic()
-            all_batches = [
-                self.particles[idx : idx + batch_size]
-                for idx in range(0, len(self.particles), batch_size)
-            ]
-
             if rstate is not None and rstate.active_iteration == iteration:
                 prev_gbest_val = (
                     rstate.prev_gbest_val
@@ -1494,30 +1471,14 @@ class LLMPSONASOptimizer:
                 )
                 num_dedup_iter = rstate.num_dedup_iter
                 num_pbest_updates_iter = rstate.num_pbest_updates_iter
-                pending_gbest_candidates = list(rstate.pending_gbest_candidates)
                 iter_elapsed_offset = rstate.iter_elapsed_offset_sec
                 base_cumulative_before_iter = max(
                     0.0, self.cumulative_elapsed_sec - iter_elapsed_offset
                 )
                 processed_ids: Set[int] = set(rstate.processed_particle_ids)
-
-                if rstate.batch_size_at_checkpoint == batch_size:
-                    indexed_batches = list(
-                        enumerate(all_batches[rstate.next_batch_idx :], start=rstate.next_batch_idx)
-                    )
-                    total_batches_this_iter = len(all_batches)
-                else:
-                    rem_particles = [
-                        p for p in self.particles if p.particle_id not in processed_ids
-                    ]
-                    rem_batches = [
-                        rem_particles[idx : idx + batch_size]
-                        for idx in range(0, len(rem_particles), batch_size)
-                    ]
-                    indexed_batches = list(
-                        enumerate(rem_batches, start=rstate.next_batch_idx)
-                    )
-                    total_batches_this_iter = rstate.next_batch_idx + len(rem_batches)
+                pending_particles = [
+                    p for p in self.particles if p.particle_id not in processed_ids
+                ]
                 rstate = None
             else:
                 prev_gbest_val = self.gbest.true_val_acc
@@ -1527,111 +1488,125 @@ class LLMPSONASOptimizer:
                 num_prob_queries_iter = 0
                 num_dedup_iter = 0
                 num_pbest_updates_iter = 0
-                pending_gbest_candidates = []
                 iter_elapsed_offset = 0.0
                 base_cumulative_before_iter = self.cumulative_elapsed_sec
                 processed_ids = set()
-                indexed_batches = list(enumerate(all_batches))
-                total_batches_this_iter = len(all_batches)
+                pending_particles = list(self.particles)
 
-            for batch_idx, mini_batch in indexed_batches:
+            for p_idx, particle in enumerate(pending_particles):
                 if self._budget_reached():
                     break
 
-                num_pbest_updates_iter += self._sync_queried_particles(mini_batch)
-                proposals = self._request_batch_proposals(
-                    mini_batch=mini_batch,
+                num_pbest_updates_iter += self._sync_queried_particles((particle,))
+                prev_snap = particle.current
+                proposal = self._request_particle_proposal(
+                    particle=particle,
                     iteration=iteration,
-                    batch_idx=batch_idx,
                 )
 
-                # Resolve the intent against the pbest seen by the model. A prior
-                # peer can validate a better personal best while executing the batch.
-                restore_ids = {
-                    p.particle_id for p in mini_batch if proposals[p.particle_id].restores(p)
-                }
-                for particle in mini_batch:
-                    # An earlier particle in this batch may have validated the current position.
-                    num_pbest_updates_iter += self._sync_queried_particles((particle,))
-                    prev_snap = particle.current
-                    proposal = proposals[particle.particle_id]
-                    restore_reason = None
-                    restored_from_arch = None
-                    if particle.particle_id in restore_ids:
-                        restore_reason = proposal.reason
-                        restored_from_arch = prev_snap.arch_str
-                        # The snapshot already has both scores. Only the following
-                        # search move is evaluated, with a fresh tool session.
-                        particle.current = prev_snap = dataclasses.replace(particle.pbest)
-                        particle.inertia = None
-                        proposal = self._request_batch_proposals(
-                            [particle], iteration, batch_idx, max_parse_attempts=1, after_restore=True,
-                        )[particle.particle_id]
-                    llm_arch = proposal.new_arch
-                    llm_reason = proposal.reason
-
-                    assert self.gbest is not None
-                    final_arch, new_proxy_score = self._resolve_proposal(
-                        llm_arch,
-                        prev_snap.arch_str,
-                        pbest_score=particle.pbest.proxy_score,
-                        gbest_score=self.gbest.proxy_score,
-                    )
-                    was_dedup_mutated = final_arch != llm_arch
-                    if was_dedup_mutated:
-                        num_dedup_iter += 1
-
-                    snap, is_prob_query, improves = self._evaluate_move(
-                        particle, final_arch, new_proxy_score, pending_gbest_candidates,
-                    )
-                    new_true_val_acc = snap.true_val_acc
-                    num_queries_iter += int(new_true_val_acc is not None)
-                    num_prob_queries_iter += int(is_prob_query)
-                    num_pbest_updates_iter += int(improves)
-
-                    # Keep measured scores attached to the actual position only.
-                    proposal_log = "" if proposal.is_fallback else build_spliced_modification_log(
+                restore_reason = None
+                restored_from_arch = None
+                if proposal.restores(particle):
+                    restore_reason = proposal.reason
+                    restored_from_arch = prev_snap.arch_str
+                    restored_snap = dataclasses.replace(particle.pbest)
+                    restore_log = build_spliced_modification_log(
                         prev_arch=prev_snap.arch_str,
-                        llm_arch=llm_arch,
-                        final_arch=final_arch,
-                        llm_reason=llm_reason,
-                        was_dedup_mutated=was_dedup_mutated,
+                        llm_arch=restored_snap.arch_str,
+                        final_arch=restored_snap.arch_str,
+                        llm_reason=restore_reason,
+                        was_dedup_mutated=False,
                     )
-
-                    llm_raw_arch_val = None if proposal.is_fallback else llm_arch
-                    llm_raw_proxy_val = (
-                        self.evaluated_proxy_archive.get(llm_arch)
-                        if llm_raw_arch_val is not None
-                        else None
-                    )
-                    llm_raw_true_val = (
-                        self.benchmark.queried_val_archive.get(llm_arch)
-                        if llm_raw_arch_val is not None
-                        else None
-                    )
-
+                    # Move directly back to pbest and record the old_current -> pbest transition
+                    # plus the forward-looking direction before launching `after_restore`.
+                    particle.current = restored_snap
                     particle.inertia = InertiaRecord(
                         prev_arch=prev_snap.arch_str,
                         prev_proxy_score=prev_snap.proxy_score,
                         prev_true_val_acc=prev_snap.true_val_acc,
-                        new_arch=final_arch,
-                        new_proxy_score=new_proxy_score,
-                        new_true_val_acc=new_true_val_acc,
-                        modification_reason=proposal_log,
-                        strategy=proposal.strategy,
+                        new_arch=restored_snap.arch_str,
+                        new_proxy_score=restored_snap.proxy_score,
+                        new_true_val_acc=restored_snap.true_val_acc,
+                        modification_reason=restore_log,
+                        strategy="cognitive",
                         direction=proposal.direction,
-                        restored_from_arch=restored_from_arch,
-                        restore_reason=restore_reason,
-                        was_dedup_mutated=was_dedup_mutated,
-                        llm_raw_arch=llm_raw_arch_val,
-                        llm_raw_proxy_score=llm_raw_proxy_val,
-                        llm_raw_true_val_acc=llm_raw_true_val,
+                        was_dedup_mutated=False,
+                        llm_raw_arch=restored_snap.arch_str,
+                        llm_raw_proxy_score=restored_snap.proxy_score,
+                        llm_raw_true_val_acc=restored_snap.true_val_acc,
                     )
-                    particle.current = snap
-                    processed_ids.add(particle.particle_id)
+                    prev_snap = restored_snap
+                    proposal = self._request_particle_proposal(
+                        particle=particle,
+                        iteration=iteration,
+                        after_restore=True,
+                    )
 
-                # Save mid-iteration checkpoint after each mini-batch if further batches remain
-                if batch_idx + 1 < total_batches_this_iter and not self._budget_reached():
+                llm_arch = proposal.new_arch
+                llm_reason = proposal.reason
+
+                assert self.gbest is not None
+                final_arch, new_proxy_score = self._resolve_proposal(
+                    llm_arch,
+                    prev_snap.arch_str,
+                    pbest_score=particle.pbest.proxy_score,
+                    gbest_score=self.gbest.proxy_score,
+                )
+                was_dedup_mutated = final_arch != llm_arch
+                if was_dedup_mutated:
+                    num_dedup_iter += 1
+
+                snap, is_prob_query, improves = self._evaluate_move(
+                    particle, final_arch, new_proxy_score,
+                )
+                new_true_val_acc = snap.true_val_acc
+                num_queries_iter += int(new_true_val_acc is not None)
+                num_prob_queries_iter += int(is_prob_query)
+                num_pbest_updates_iter += int(improves)
+
+                # Keep measured scores attached to the actual position only.
+                proposal_log = "" if proposal.is_fallback else build_spliced_modification_log(
+                    prev_arch=prev_snap.arch_str,
+                    llm_arch=llm_arch,
+                    final_arch=final_arch,
+                    llm_reason=llm_reason,
+                    was_dedup_mutated=was_dedup_mutated,
+                )
+
+                llm_raw_arch_val = None if proposal.is_fallback else llm_arch
+                llm_raw_proxy_val = (
+                    self.evaluated_proxy_archive.get(llm_arch)
+                    if llm_raw_arch_val is not None
+                    else None
+                )
+                llm_raw_true_val = (
+                    self.benchmark.queried_val_archive.get(llm_arch)
+                    if llm_raw_arch_val is not None
+                    else None
+                )
+
+                particle.inertia = InertiaRecord(
+                    prev_arch=prev_snap.arch_str,
+                    prev_proxy_score=prev_snap.proxy_score,
+                    prev_true_val_acc=prev_snap.true_val_acc,
+                    new_arch=final_arch,
+                    new_proxy_score=new_proxy_score,
+                    new_true_val_acc=new_true_val_acc,
+                    modification_reason=proposal_log,
+                    strategy=proposal.strategy,
+                    direction=proposal.direction,
+                    restored_from_arch=restored_from_arch,
+                    restore_reason=restore_reason,
+                    was_dedup_mutated=was_dedup_mutated,
+                    llm_raw_arch=llm_raw_arch_val,
+                    llm_raw_proxy_score=llm_raw_proxy_val,
+                    llm_raw_true_val_acc=llm_raw_true_val,
+                )
+                particle.current = snap
+                processed_ids.add(particle.particle_id)
+
+                # Save mid-iteration checkpoint after each particle if further particles remain
+                if p_idx + 1 < len(pending_particles) and not self._budget_reached():
                     partial_elapsed = round(
                         iter_elapsed_offset + (time.monotonic() - iter_t0), 3
                     )
@@ -1644,8 +1619,6 @@ class LLMPSONASOptimizer:
                         no_improve_counter=no_improve_counter,
                         active_iteration=iteration,
                         iter_state={
-                            "next_batch_idx": batch_idx + 1,
-                            "batch_size_at_checkpoint": batch_size,
                             "processed_particle_ids": sorted(processed_ids),
                             "prev_gbest_val": prev_gbest_val,
                             "queries_before_iter": queries_before_iter,
@@ -1653,9 +1626,6 @@ class LLMPSONASOptimizer:
                             "num_prob_queries_iter": num_prob_queries_iter,
                             "num_dedup_iter": num_dedup_iter,
                             "num_pbest_updates_iter": num_pbest_updates_iter,
-                            "pending_gbest_candidates": [
-                                c.to_dict() for c in pending_gbest_candidates
-                            ],
                             "elapsed_sec": partial_elapsed,
                         },
                     )
@@ -1672,22 +1642,12 @@ class LLMPSONASOptimizer:
                 if move.restored_from_arch is not None:
                     strategy_counts["cognitive"] += 1
 
-            replacements = self._relieve_crowding(pending_gbest_candidates)
+            replacements = self._relieve_crowding()
             num_queries_iter += sum(r["queried"] for r in replacements)
             num_prob_queries_iter += sum(r["probabilistic"] for r in replacements)
             num_pbest_updates_iter += sum(r["pbest_updated"] for r in replacements)
             num_direct_queries_iter = num_queries_iter - num_prob_queries_iter
             logger.info("Iter %02d strategies=%s LLM relocations=%d", iteration, strategy_counts, len(replacements))
-
-            # Synchronous gbest update option
-            if self.cfg.pso.gbest_update_mode == "per_iteration":
-                for cand in pending_gbest_candidates:
-                    if self._is_true_better(cand, self.gbest):
-                        self.gbest = ArchSnapshot(
-                            arch_str=cand.arch_str,
-                            proxy_score=cand.proxy_score,
-                            true_val_acc=cand.true_val_acc,
-                        )
 
             iters_completed = iteration
             assert self.gbest.true_val_acc is not None

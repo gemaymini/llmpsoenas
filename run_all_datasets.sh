@@ -55,7 +55,6 @@ fi
   IFS= read -r _CFG_PROXY
   IFS= read -r _CFG_DEVICE
   IFS= read -r _CFG_NUM_PARTICLES
-  IFS= read -r _CFG_BATCH_SIZE
   IFS= read -r _CFG_MAX_ITERS
   IFS= read -r _CFG_WARMUP
   IFS= read -r _CFG_PATIENCE
@@ -89,7 +88,6 @@ vals = [
     ProxyConfig.proxy_name,
     ProxyConfig.device,
     PSOConfig.num_particles,
-    PSOConfig.llm_batch_size,
     PSOConfig.max_iters,
     PSOConfig.warmup_iters,
     PSOConfig.early_stop_patience,
@@ -116,7 +114,6 @@ SHOW_NASBENCH201="${SHOW_NASBENCH201:-${_CFG_SHOW_NB201}}"  # 0 -> omit NAS-Benc
 PROXY="${PROXY:-${_CFG_PROXY}}"
 DEVICE="${DEVICE:-${_CFG_DEVICE}}"
 NUM_PARTICLES="${NUM_PARTICLES:-${_CFG_NUM_PARTICLES}}"
-LLM_BATCH_SIZE="${LLM_BATCH_SIZE:-${_CFG_BATCH_SIZE}}"
 MAX_ITERS="${MAX_ITERS:-${_CFG_MAX_ITERS}}"
 WARMUP_ITERS="${WARMUP_ITERS:-${_CFG_WARMUP}}"
 PATIENCE="${PATIENCE:-${_CFG_PATIENCE}}"
@@ -148,7 +145,7 @@ echo "  Python         : ${PYTHON_BIN}"
 echo "  Model          : ${MODEL} (${API_BASE})"
 echo "  Benchmark Path : ${BENCHMARK_PATH:-<mock>}"
 echo "  Proxy / Device : ${PROXY} / ${DEVICE}"
-echo "  Swarm / Iters  : N=${NUM_PARTICLES}, batch=${LLM_BATCH_SIZE}, max_iters=${MAX_ITERS}, warmup=${WARMUP_ITERS}, patience=${PATIENCE}, budget=${MAX_TRUE_QUERIES}"
+echo "  Swarm / Iters  : N=${NUM_PARTICLES}, max_iters=${MAX_ITERS}, warmup=${WARMUP_ITERS}, patience=${PATIENCE}, budget=${MAX_TRUE_QUERIES}"
 echo "  Seeds          : base_seed=${SEED}, num_runs=${NUM_RUNS}"
 echo "  Show Space Name: ${SHOW_NASBENCH201}"
 echo "  Output Root    : ${OUTPUT_ROOT}"
@@ -171,7 +168,6 @@ for idx in "${!DATASETS[@]}"; do
     --proxy "${PROXY}"
     --device "${DEVICE}"
     --num-particles "${NUM_PARTICLES}"
-    --llm-batch-size "${LLM_BATCH_SIZE}"
     --max-iters "${MAX_ITERS}"
     --warmup-iters "${WARMUP_ITERS}"
     --patience "${PATIENCE}"

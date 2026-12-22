@@ -215,7 +215,7 @@ def relocation_prompt(p: Particle, gbest: ArchSnapshot, radius: int, dataset: st
         "Use your architecture priors on spatial filtering, complementary paths and shortcuts, especially "
         "if validation is sparse or tied. Lift is association, not a guarantee of accuracy. "
         "Use find_unexplored to explore motifs of your choice or design a new encoding yourself. "
-        "Compare alternatives and call check_encodings before committing. "
+        "Batch 2-4 candidate encodings per check_encodings call before committing. "
         "Explain why this region has potential using a distribution observation and a structural prior. "
         "Return only JSON with one proposal in this format:\n"
         + json.dumps(template)
