@@ -184,16 +184,23 @@ class PSOConfig:
     # Total budget of unique true performance queries across init + search (default: 100; None/<=0 = unlimited).
     # Early stopping spends any remaining finite budget before final testing.
     max_true_queries: Optional[int] = 100
-    # Per-edge mutation probability when deduplicating an already-queried (or self-colliding) encoding
+    # Quota-based Top-K true validation queries per iteration (None/<=0 = query all unqueried candidates each round).
+    # Default 6 pairs with 10 initial particles + 15 search rounds (10 + 15 * 6 = 100 queries).
+    queries_per_iter: Optional[int] = 6
+    # Weight in [0, 1] balancing structural Hamming diversity vs proxy rank during per-iteration Top-K selection.
+    query_diversity_weight: float = 0.4
+    # Per-edge mutation probability when deduplicating an already-evaluated (or self-colliding) encoding
     dedup_mutation_prob: float = 1.0 / 6.0
-    # Budget-annealed query probability parameters for the (pbest, gbest) dual-truth-anchored gate
-    query_prob_delta: float = 0.15
-    query_prob_alpha: float = 0.5
-    query_prob_kappa: float = 0.35
-    query_prob_tau_min: float = 0.08
-    query_prob_tau_max: float = 0.35
-    # "per_batch": update gbest immediately after each mini-batch (asynchronous PSO)
-    # "per_iteration": update gbest after all mini-batches in the current round finish (synchronous PSO)
+    # Native tool-calling round limits for batch proposals and targeted retry / duplicate repair
+    propose_max_tool_rounds: int = 8
+    repair_extra_tool_rounds: int = 3
+    # Local neighborhood-smoothed validation model selection parameters (Step 4 final architecture selection)
+    enable_neighborhood_selection: bool = True
+    selection_val_margin: float = 0.45
+    selection_self_weight: float = 0.6
+    selection_neighborhood_radius: int = 1
+    selection_neighborhood_top_k: int = 3
+    # "per_batch": update gbest immediately when evaluated; "per_iteration": update at round end
     gbest_update_mode: Literal["per_batch", "per_iteration"] = "per_batch"
     # Avoid sampling completely disconnected (Node 0 -/-> Node 3) cells during random init
     avoid_disconnected: bool = False
@@ -209,10 +216,35 @@ class PSOConfig:
     def __post_init__(self) -> None:
         if self.max_true_queries is not None and self.max_true_queries <= 0:
             self.max_true_queries = None
+        if self.queries_per_iter is not None and self.queries_per_iter <= 0:
+            self.queries_per_iter = None
+        if not (0.0 <= self.query_diversity_weight <= 1.0):
+            raise ValueError(
+                f"query_diversity_weight must be in [0, 1], got {self.query_diversity_weight}"
+            )
         if not (0.0 < self.dedup_mutation_prob <= 1.0):
             raise ValueError(
                 f"dedup_mutation_prob must be in (0, 1], got {self.dedup_mutation_prob}"
             )
+        if type(self.propose_max_tool_rounds) is not int or self.propose_max_tool_rounds < 1:
+            raise ValueError("propose_max_tool_rounds must be an integer >= 1")
+        if type(self.repair_extra_tool_rounds) is not int or self.repair_extra_tool_rounds < 0:
+            raise ValueError("repair_extra_tool_rounds must be a nonnegative integer")
+        if self.selection_val_margin < 0.0:
+            raise ValueError(
+                f"selection_val_margin must be >= 0.0, got {self.selection_val_margin}"
+            )
+        if not (0.0 < self.selection_self_weight <= 1.0):
+            raise ValueError(
+                f"selection_self_weight must be in (0, 1], got {self.selection_self_weight}"
+            )
+        if (
+            type(self.selection_neighborhood_radius) is not int
+            or not 1 <= self.selection_neighborhood_radius <= 5
+        ):
+            raise ValueError("selection_neighborhood_radius must be an integer in [1, 5]")
+        if type(self.selection_neighborhood_top_k) is not int or self.selection_neighborhood_top_k < 1:
+            raise ValueError("selection_neighborhood_top_k must be an integer >= 1")
         if type(self.crowding_radius) is not int or not 0 <= self.crowding_radius < 6:
             raise ValueError("crowding_radius must be an integer in [0, 5]")
         if type(self.crowding_capacity) is not int or self.crowding_capacity < 0:
@@ -220,10 +252,6 @@ class PSOConfig:
         if (type(self.social_max_per_group) is not int
                 or not 0 <= self.social_max_per_group <= SOCIAL_MAX_PER_GROUP):
             raise ValueError(f"social_max_per_group must be an integer in [0, {SOCIAL_MAX_PER_GROUP}]")
-        if self.query_prob_delta < 0.0:
-            raise ValueError(
-                f"query_prob_delta must be >= 0.0, got {self.query_prob_delta}"
-            )
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PSOConfig":

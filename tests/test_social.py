@@ -53,8 +53,7 @@ class TestSocialRetrieval(unittest.TestCase):
         self.opt.evaluated_proxy_archive = self.proxy.copy()
 
     def knowledge(self) -> SocialKnowledgeBase:
-        return SocialKnowledgeBase(self.val, self.proxy, self.batch, self.best, 2,
-                                   self.opt._passes_proxy_gate_threshold)
+        return SocialKnowledgeBase(self.val, self.proxy, self.batch, self.best, 2)
 
     def test_read_only_tools_rank_by_validation_and_follow_particle_choices(self) -> None:
         kb = self.knowledge()
@@ -103,7 +102,7 @@ class TestSocialRetrieval(unittest.TestCase):
             "particle_id": 9, "encodings": [" " + hit, self.archs[4], self.archs[-1], cell("222222")],
         }))
         self.assertEqual([c["reason"] for c in result["checks"]],
-                         ["already_queried", "below_proxy_gate", None, None])
+                         ["already_queried", None, None, None])
         self.assertNotIn("groups", vars(kb))
 
     def test_chat_payloads_parallel_reads_then_check_then_targeted_repair(self) -> None:
@@ -185,8 +184,66 @@ class TestSocialRetrieval(unittest.TestCase):
         result = second["input"][-1]
         self.assertEqual(result["type"], "function_call_output")
         self.assertEqual(result["call_id"], "f")
-        self.assertIn("error", json.loads(result["output"]))
+        out_json = json.loads(result["output"])
+        self.assertIn("error", out_json)
+        self.assertEqual(
+            out_json["notice"],
+            "Tool round limit reached. Output the final JSON immediately using your verified candidates.",
+        )
         self.assertEqual(final.content, "final")
+
+    def test_deepseek_tool_limit_omits_tools_field_scrubs_dsml_and_grants_repair_rounds(self) -> None:
+        from llm_pso_nas.llm.tool_calling import TOOL_LIMIT_NOTICE, contains_dsml
+
+        client = OpenAILLMClient(LLMConfig(api_key="test", model="deepseek-flash", thinking=False))
+        client._sdk_client = None
+        kb = self.knowledge()
+        tools = ToolSession(kb)
+        self.assertEqual(tools.max_rounds, 8)
+
+        # Restrict to 1 round to verify graceful finalization at self.rounds == self.max_rounds
+        tools_1 = ToolSession(kb, max_rounds=1)
+        fn_call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "query_social",
+                "arguments": json.dumps({"particle_id": 7, "high_count": 1, "low_count": 1, "order": "nearest"}),
+            },
+        }
+        dsml_dirty = (
+            'Let me run one more check.\n<｜｜DSML｜｜ calls>\n'
+            '<｜｜DSML｜｜ invoke name="check_encodings">'
+            '<｜｜DSML｜｜ parameter name="encodings" string="false">["|none~0|+|none~0|none~1|+|skip_connect~0|none~1|none~2|"]</｜｜DSML｜｜ parameter>'
+            "</｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
+        )
+        api_responses = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [fn_call]}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"content": dsml_dirty}}]},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [fn_call]}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"content": '{"particles": []}'}}]},
+        ]
+        with patch.object(client, "_post_urllib_json", side_effect=api_responses) as post:
+            resp1 = client.generate("propose batch", tools=tools_1)
+            # First call had tools + auto; second call hit max_rounds=1 so DeepSeek request MUST NOT carry `tools`!
+            req1, req2 = [c.args[1] for c in post.call_args_list]
+            self.assertIn("tools", req1)
+            self.assertNotIn("tools", req2)
+            self.assertNotIn("tool_choice", req2)
+            last_tool_msg = json.loads(req2["messages"][-1]["content"])
+            self.assertEqual(last_tool_msg["notice"], TOOL_LIMIT_NOTICE)
+            self.assertTrue(contains_dsml(resp1.content))
+
+            # Scrubbing and granting independent extra rounds removes all DSML from history and re-enables tools
+            tools_1.scrub_last_assistant()
+            tools_1.grant_extra_rounds(3)
+            self.assertFalse(any(contains_dsml(m.get("content")) for m in tools_1.messages))
+            resp2 = client.generate("retry failed particle", tools=tools_1)
+            req3 = post.call_args_list[2].args[1]
+            self.assertIn("tools", req3)
+            self.assertEqual(req3["tool_choice"], "auto")
+            self.assertFalse(any(contains_dsml(m.get("content")) for m in req3["messages"]))
+            self.assertEqual(resp2.content, '{"particles": []}')
 
     def test_sdk_transmits_native_tool_messages(self) -> None:
         try:
@@ -256,16 +313,17 @@ class TestSocialRetrieval(unittest.TestCase):
         self.assertFalse(tools.events)
         self.assertNotIn("groups", vars(kb))
 
-    def test_repaired_edits_still_pass_through_the_dual_truth_gate(self) -> None:
+    def test_repaired_edits_pass_through_quota_top_k_query(self) -> None:
         init = [cell("111111"), cell("222222"), cell("333333")]
         below, above, peer = cell("123123"), cell("231231"), cell("321321")
         scores = dict(zip(init + [below, above, peer], (100, 180, 140, 20, 200, 30)))
         values = dict(zip(init + [above], (95, 81, 87, 90)))
-        # The highest proxy score belongs to an inferior architecture. One repair
-        # is below the gate, the other qualifies for deterministic validation.
+        # With max_true_queries=4 (1 remaining after 3 init) and queries_per_iter=1,
+        # Top-1 quota selects `above` (highest proxy rank + equal diversity), leaving `below` and `peer` in proxy_only_archive.
         with tempfile.TemporaryDirectory() as tmp:
             cfg = ExperimentConfig(pso=PSOConfig(
                 num_particles=3, llm_batch_size=3, max_iters=1, max_true_queries=4,
+                queries_per_iter=1, query_diversity_weight=0.0,
                 output_dir=tmp,
             ))
             bench = MockNASBench201Evaluator()

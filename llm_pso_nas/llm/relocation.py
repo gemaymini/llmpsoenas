@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from functools import cached_property, lru_cache
 from operator import itemgetter
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 from ..particle import ArchSnapshot, Particle, format_optional_acc
 from ..search_space.nasbench201 import (
@@ -41,8 +41,8 @@ class RelocationKnowledgeBase(SocialKnowledgeBase):
         target: Particle,
         gbest: ArchSnapshot,
         limit: int,
-        passes_gate: Callable[[float, float, float], bool],
-        radius: int,
+        passes_gate: Optional[Callable[[float, float, float], bool]] = None,
+        radius: int = 1,
     ) -> None:
         super().__init__(queried, scores, [target], gbest, limit, passes_gate)
         self.pid = target.particle_id
@@ -215,7 +215,7 @@ def relocation_prompt(p: Particle, gbest: ArchSnapshot, radius: int, dataset: st
         "Use your architecture priors on spatial filtering, complementary paths and shortcuts, especially "
         "if validation is sparse or tied. Lift is association, not a guarantee of accuracy. "
         "Use find_unexplored to explore motifs of your choice or design a new encoding yourself. "
-        "Compare alternatives and call check_encodings before committing. "
+        "Compare alternatives and batch 2-4 candidate encodings in check_encodings before committing. "
         "Explain why this region has potential using a distribution observation and a structural prior. "
         "Return only JSON with one proposal in this format:\n"
         + json.dumps(template)

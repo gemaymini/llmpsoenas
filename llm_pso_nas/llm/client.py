@@ -497,10 +497,12 @@ class MockLLMClient(BaseLLMClient):
             })
 
         results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
-        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in options["tools"]}
+        tool_defs = options.get("tools") or []
+        auto_tools = bool(tool_defs) and options.get("tool_choice") == "auto"
+        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in tool_defs}
         if "query_distribution" in schemas:
             return self._relocation_turn(schemas, results, request, calls)
-        if not results and options["tool_choice"] == "auto":
+        if not results and auto_tools and "query_social" in schemas:
             schema = schemas["query_social"]
             count = min(2, schema["properties"]["high_count"]["maximum"])
             for match in self._PARTICLE_BLOCK_RE.finditer(prompt):
@@ -535,7 +537,7 @@ class MockLLMClient(BaseLLMClient):
                 return LLMResponse(content=prior["content"])
 
         draft = self._propose(prompt, examples, blocked, gbest)
-        if options["tool_choice"] == "auto":
+        if auto_tools:
             for item in json.loads(draft.content)["particles"]:
                 if item["novelty_witness"] == "restore pbest":
                     continue
@@ -637,10 +639,20 @@ class MockLLMClient(BaseLLMClient):
             protected = None
             if strategy == "cognitive":
                 different = [i for i in range(6) if curr_ops[i] != pbest_ops[i]]
+                if not different:
+                    strategy = "inertia"
+            if strategy == "cognitive":
+                different = [i for i in range(6) if curr_ops[i] != pbest_ops[i]]
                 protected = self.rng.choice(different)
                 new_ops[protected] = pbest_ops[protected]
                 restore = new_ops == list(pbest_ops)
-                direction = "Recover effective pathways after validation declined."
+                if restore:
+                    direction = (
+                        "Preserve personal-best operators that prevented degradation, and explore "
+                        "alternative edge refinements starting from pbest next round."
+                    )
+                else:
+                    direction = "Recover effective pathways after validation declined."
                 reasons.append(f"Validation fell. Restore the personal-best operator on {EDGE_NAMES[protected]}")
             elif strategy == "social":
                 def contrast(i: int, op: str) -> float:

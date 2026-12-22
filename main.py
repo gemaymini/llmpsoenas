@@ -63,6 +63,9 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
     _default_budget = (
         PSOConfig.max_true_queries if PSOConfig.max_true_queries is not None else 0
     )
+    _default_queries_per_iter = (
+        PSOConfig.queries_per_iter if PSOConfig.queries_per_iter is not None else 0
+    )
 
     # LLM parameters
     parser.add_argument(
@@ -219,6 +222,54 @@ def _build_arg_parser(suppress_defaults: bool = False) -> argparse.ArgumentParse
             f"(default: {_default_budget}; pass 0 or negative for unlimited). Early stopping spends the "
             "remaining budget on proxy-ranked, diverse candidates."
         ),
+    )
+    parser.add_argument(
+        "--queries-per-iter",
+        type=int,
+        default=_d(_default_queries_per_iter),
+        help=(
+            f"Quota-based Top-K true validation queries per iteration selecting by diversity + proxy rank "
+            f"(default: {_default_queries_per_iter}; pass 0 or negative to query all unqueried candidates each round)"
+        ),
+    )
+    parser.add_argument(
+        "--query-diversity-weight",
+        type=float,
+        default=_d(PSOConfig.query_diversity_weight),
+        help=(
+            f"Diversity weight in [0, 1] balancing Hamming diversity vs proxy rank in Top-K query selection "
+            f"(default: {PSOConfig.query_diversity_weight})"
+        ),
+    )
+    parser.add_argument(
+        "--propose-max-tool-rounds",
+        type=int,
+        default=_d(PSOConfig.propose_max_tool_rounds),
+        help=f"Maximum tool-calling rounds for batch proposal turns (default: {PSOConfig.propose_max_tool_rounds})",
+    )
+    parser.add_argument(
+        "--repair-extra-tool-rounds",
+        type=int,
+        default=_d(PSOConfig.repair_extra_tool_rounds),
+        help=f"Independent extra tool-calling rounds granted on retry or social_repair (default: {PSOConfig.repair_extra_tool_rounds})",
+    )
+    parser.add_argument(
+        "--no-neighborhood-selection",
+        action="store_true",
+        default=_d(not PSOConfig.enable_neighborhood_selection),
+        help="Disable local neighborhood-smoothed validation model selection and revert to single-point max val_acc",
+    )
+    parser.add_argument(
+        "--selection-val-margin",
+        type=float,
+        default=_d(PSOConfig.selection_val_margin),
+        help=f"Validation accuracy window (pp) below max val_acc for neighborhood-smoothed final selection (default: {PSOConfig.selection_val_margin})",
+    )
+    parser.add_argument(
+        "--selection-self-weight",
+        type=float,
+        default=_d(PSOConfig.selection_self_weight),
+        help=f"Self validation accuracy weight in (0, 1] for neighborhood-smoothed final selection (default: {PSOConfig.selection_self_weight})",
     )
     parser.add_argument(
         "--dedup-mutation-prob",
@@ -826,6 +877,41 @@ def main(argv: list[str] | None = None) -> int:
                 if "max_true_queries" in explicit_keys
                 else saved_exp_cfg.pso.max_true_queries
             ),
+            queries_per_iter=(
+                args.queries_per_iter
+                if "queries_per_iter" in explicit_keys
+                else saved_exp_cfg.pso.queries_per_iter
+            ),
+            query_diversity_weight=(
+                args.query_diversity_weight
+                if "query_diversity_weight" in explicit_keys
+                else saved_exp_cfg.pso.query_diversity_weight
+            ),
+            propose_max_tool_rounds=(
+                args.propose_max_tool_rounds
+                if "propose_max_tool_rounds" in explicit_keys
+                else saved_exp_cfg.pso.propose_max_tool_rounds
+            ),
+            repair_extra_tool_rounds=(
+                args.repair_extra_tool_rounds
+                if "repair_extra_tool_rounds" in explicit_keys
+                else saved_exp_cfg.pso.repair_extra_tool_rounds
+            ),
+            enable_neighborhood_selection=(
+                (not args.no_neighborhood_selection)
+                if "no_neighborhood_selection" in explicit_keys
+                else saved_exp_cfg.pso.enable_neighborhood_selection
+            ),
+            selection_val_margin=(
+                args.selection_val_margin
+                if "selection_val_margin" in explicit_keys
+                else saved_exp_cfg.pso.selection_val_margin
+            ),
+            selection_self_weight=(
+                args.selection_self_weight
+                if "selection_self_weight" in explicit_keys
+                else saved_exp_cfg.pso.selection_self_weight
+            ),
             dedup_mutation_prob=(
                 args.dedup_mutation_prob
                 if "dedup_mutation_prob" in explicit_keys
@@ -895,6 +981,13 @@ def main(argv: list[str] | None = None) -> int:
             warmup_iters=args.warmup_iters,
             early_stop_patience=args.patience,
             max_true_queries=args.max_true_queries,
+            queries_per_iter=args.queries_per_iter,
+            query_diversity_weight=args.query_diversity_weight,
+            propose_max_tool_rounds=args.propose_max_tool_rounds,
+            repair_extra_tool_rounds=args.repair_extra_tool_rounds,
+            enable_neighborhood_selection=not args.no_neighborhood_selection,
+            selection_val_margin=args.selection_val_margin,
+            selection_self_weight=args.selection_self_weight,
             dedup_mutation_prob=args.dedup_mutation_prob,
             crowding_radius=args.crowding_radius,
             crowding_capacity=args.crowding_capacity,

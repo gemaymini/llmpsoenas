@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from functools import cached_property
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..particle import ArchSnapshot, Particle
 from ..search_space.nasbench201 import (
@@ -34,7 +34,7 @@ class SocialKnowledgeBase:
         particles: Sequence[Particle],
         gbest: ArchSnapshot,
         limit: int,
-        passes_gate: Callable[[float, float, float], bool],
+        passes_gate: Optional[Callable[[float, float, float], bool]] = None,
     ) -> None:
         self.queried = queried
         self.scores = scores
@@ -58,15 +58,16 @@ class SocialKnowledgeBase:
             ),
             _function(
                 "check_encodings",
-                "Check draft cells against the full validation archive and cached proxy gate. "
+                "Check draft cells against the full validation archive. "
+                "Batch 2-4 candidate encodings per call instead of checking one by one. "
                 "No evaluation occurs. Change blocked drafts before final submission.",
                 particle_id=pid,
                 encodings={"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8},
             ),
             _function(
                 "get_gbest",
-                "Read the validated global best encoding and its forbidden single-edge substitutions, "
-                "including previously validated and below-gate proxy-only cells.",
+                "Read the validated global best encoding and its forbidden single-edge substitutions "
+                "that have already been validated.",
                 particle_id=pid,
             ),
         ]
@@ -170,8 +171,12 @@ class SocialKnowledgeBase:
     def _blocked(self, p: Particle, arch: str) -> str | None:
         if arch in self.queried:
             return "already_queried"
-        if arch in self.scores and not self.passes_gate(
-            self.scores[arch], p.pbest.proxy_score, self.gbest.proxy_score
+        if (
+            self.passes_gate is not None
+            and arch in self.scores
+            and not self.passes_gate(
+                self.scores[arch], p.pbest.proxy_score, self.gbest.proxy_score
+            )
         ):
             return "below_proxy_gate"
         return None
