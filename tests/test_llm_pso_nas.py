@@ -1169,15 +1169,19 @@ class TestLLMPSOIntegration(unittest.TestCase):
     def test_dual_truth_pbest_gbest_gate_annealed_prob_and_early_stop_finale(self) -> None:
         import math
 
-        # 1. Default max_true_queries is 100, dedup_mutation_prob is 1/6, query_prob_delta is 0.15
+        # 1. Default max_true_queries is 100, dedup_mutation_prob is 1/6, tuned pacing defaults
         default_cfg = PSOConfig()
         self.assertEqual(default_cfg.max_true_queries, 100)
         self.assertAlmostEqual(default_cfg.dedup_mutation_prob, 1.0 / 6.0, places=6)
-        self.assertAlmostEqual(default_cfg.query_prob_delta, 0.15, places=6)
+        self.assertAlmostEqual(default_cfg.query_prob_delta, 0.30, places=6)
+        self.assertAlmostEqual(default_cfg.query_prob_alpha, 0.30, places=6)
+        self.assertAlmostEqual(default_cfg.query_prob_kappa, 0.80, places=6)
+        self.assertAlmostEqual(default_cfg.query_prob_tau_min, 0.08, places=6)
+        self.assertAlmostEqual(default_cfg.query_prob_tau_max, 0.60, places=6)
         with self.assertRaises(ValueError):
             PSOConfig(query_prob_delta=-0.01)
 
-        # 2. Exact mathematical verification of `_compute_query_probability` & `_decide_true_query`
+        # 2. Exact mathematical verification of `_compute_remaining_rounds`, `_compute_query_probability` & `_decide_true_query`
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = ExperimentConfig(
                 proxy=ProxyConfig(proxy_name="param_count"),
@@ -1192,7 +1196,28 @@ class TestLLMPSOIntegration(unittest.TestCase):
                 save_llm_traces=False,
             )
             opt._initialize_swarm()
-            # Consume 45 extra queries -> 55 used total, remaining = 45 / 90 -> r_B = 0.50
+            # Verify smooth remaining-rounds countdown across warmup (1..12) and post-warmup patience (13+)
+            self.assertEqual(opt._compute_remaining_rounds(iteration=1), 15)
+            self.assertEqual(opt._compute_remaining_rounds(iteration=12), 4)
+            self.assertEqual(opt._compute_remaining_rounds(iteration=13, no_improve_counter=0), 3)
+            self.assertEqual(opt._compute_remaining_rounds(iteration=14, no_improve_counter=1), 2)
+            self.assertEqual(opt._compute_remaining_rounds(iteration=15, no_improve_counter=2), 1)
+            # Bounded by max_iters (20) when late improvement resets stagnation
+            self.assertEqual(opt._compute_remaining_rounds(iteration=19, no_improve_counter=0), 2)
+            self.assertEqual(opt._compute_remaining_rounds(iteration=20, no_improve_counter=0), 1)
+
+            # Mid-round gbest improvement immediately restores full patience horizon
+            opt._active_iteration = 15
+            opt._active_no_improve_counter = 2
+            assert opt.gbest is not None and opt.gbest.true_val_acc is not None
+            opt._iter_prev_gbest_val = opt.gbest.true_val_acc
+            self.assertEqual(opt._compute_remaining_rounds(), 1)
+            opt._iter_prev_gbest_val = opt.gbest.true_val_acc - 0.5
+            self.assertEqual(opt._compute_remaining_rounds(), 3)
+            opt._active_iteration = None
+            opt._iter_prev_gbest_val = None
+
+            # Consume 45 extra queries -> 55 used total, remaining = 45
             all_cands = [
                 ops_to_arch_str(ops) for ops in itertools.product(NAS_BENCH_201_OPS, repeat=6)
             ]
@@ -1203,31 +1228,41 @@ class TestLLMPSOIntegration(unittest.TestCase):
                     opt.benchmark.query_validation(arch)
             self.assertEqual(opt.benchmark.num_unique_queries, 55)
 
-            # At r_B = 0.50: r_B^0.35 = 0.5^0.35, T = 0.08 + 0.27 * 0.5 = 0.215, delta = 0.15
+            # At iter=1 (rem_rounds=15): q_rem = 45 / 15 = 3.0, ref_per_round = 5.0 -> r_B = 0.60
+            # r_B^0.80 = 0.60^0.80, T = 0.08 + 0.52 * 0.60 = 0.392, delta = 0.30
             # Case A (cognitive breakthrough new > pbest -> deterministic query, even if curr was 186!)
             self.assertEqual(opt._decide_true_query(90.0, 60.0, 180.0), (True, False))
             self.assertEqual(opt._decide_true_query(157.0, 146.0, 180.0), (True, False))
-            # Lagging particle failing to improve over pbest <= s_floor_g (153.0) gets exact 0.0
+            # Lagging particle failing to improve over pbest <= s_floor_g (126.0) gets exact 0.0
             self.assertEqual(opt._compute_query_probability(60.0, 60.0, 180.0), 0.0)
             self.assertEqual(opt._decide_true_query(60.0, 60.0, 180.0), (False, False))
 
             # Case B (social proxy-inversion band gbest <= new <= pbest: gbest=156, new=157, pbest=172)
-            # Previously blocked when current was 171.3; now independent of current and high-priority!
             p_inv = opt._compute_query_probability(new_score=157.0, pbest_score=172.0, gbest_score=156.0)
-            expected_inv = 0.5 ** 0.35
+            expected_inv = 0.6 ** 0.80
             self.assertAlmostEqual(p_inv, expected_inv, places=6)
-            self.assertGreater(p_inv, 0.75)
+            self.assertGreater(p_inv, 0.65)
 
-            # Case C (global tolerance tail s_floor_g < new <= s_low: pbest=175, gbest=188 -> s_low=175, s_floor_g=159.8)
-            # Candidate new=174.04 (< min(pbest, gbest)) is rescued smoothly without needing low current!
-            s_floor_g = 188.0 * (1.0 - 0.15)
+            # Case C (global tolerance tail s_floor_g < new <= s_low: pbest=175, gbest=188 -> s_low=175, s_floor_g=131.6)
+            s_floor_g = 188.0 * (1.0 - 0.30)
             u_tail = (174.04 - s_floor_g) / (175.0 - s_floor_g)
             d_low = (175.0 - 174.04) / 175.0
             d_gb = (188.0 - 174.04) / 188.0
             p_tail = opt._compute_query_probability(new_score=174.04, pbest_score=175.0, gbest_score=188.0)
-            expected_tail = (0.5 ** 0.35) * math.sqrt(u_tail) * math.exp(-(d_low + d_gb) / 0.215)
+            expected_tail = (0.6 ** 0.80) * (u_tail ** 0.30) * math.exp(-(d_low + d_gb) / 0.392)
             self.assertAlmostEqual(p_tail, expected_tail, places=6)
             self.assertGreater(p_tail, 0.50)
+
+            # As early stopping approaches with the same remaining budget (rem_rounds: 15 -> 3 -> 2 -> 1),
+            # query probability accelerates strictly monotonically rather than decaying!
+            p_r15 = opt._compute_query_probability(132.2, 175.0, 188.0, iteration=1)
+            p_r3 = opt._compute_query_probability(132.2, 175.0, 188.0, iteration=13, no_improve_counter=0)
+            p_r2 = opt._compute_query_probability(132.2, 175.0, 188.0, iteration=14, no_improve_counter=1)
+            p_r1 = opt._compute_query_probability(132.2, 175.0, 188.0, iteration=15, no_improve_counter=2)
+            self.assertLess(p_r15, p_r3)
+            self.assertLess(p_r3, p_r2)
+            self.assertLess(p_r2, p_r1)
+            self.assertGreater(p_r1, 0.70)
 
             # Exact continuity at s_new == gbest when gbest <= pbest (156.0) and hard cutoff at s_floor_g
             p_at_gb = opt._compute_query_probability(156.0, 172.0, 156.0)
@@ -1342,10 +1377,10 @@ class TestLLMPSOIntegration(unittest.TestCase):
 
         proxy_scores = {
             init_arch: 180.0,
-            inverted_opt_arch: 174.0,  # Within (1 - 0.15) * 180 = 153 tolerance band, even when curr==pbest==gbest!
-            valley_arch: 120.0,        # <= 174 * 0.85 = 147.9 -> hard rejected (0 queries)
+            inverted_opt_arch: 174.0,  # Within (1 - 0.30) * 180 = 126 tolerance band, even when curr==pbest==gbest!
+            valley_arch: 120.0,        # <= 174 * 0.70 = 121.8 -> hard rejected (0 queries)
             high_fp_arch: 192.0,       # > max(174, 174) -> deterministic query
-            below_floor_arch: 140.0,   # <= 174 * 0.85 = 147.9 -> hard rejected even when curr=192!
+            below_floor_arch: 115.0,   # <= 174 * 0.70 = 121.8 -> hard rejected even when curr=192!
         }
         true_accs = {
             init_arch: 90.0,
@@ -1952,7 +1987,16 @@ class TestSearchResume(unittest.TestCase):
             seed_200_calls = len(
                 (ref_dir / "seed_200" / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()
             )
-            crash_target_call = seed_200_calls + 6  # Crash mid-way through Run 2 (seed=201)
+            seed_201_traces = [
+                json.loads(line)
+                for line in (ref_dir / "seed_201" / "llm_traces.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            # Crash cleanly at a particle checkpoint boundary mid-way through Run 2 (seed=201, Iter 2 P1)
+            seed_201_offset = next(
+                idx for idx, rec in enumerate(seed_201_traces, start=1)
+                if rec["iteration"] == 2 and rec["particle_id"] == 1 and rec["phase"] == "propose"
+            )
+            crash_target_call = seed_200_calls + seed_201_offset
             orig_generate = MockLLMClient.generate
             call_counter = {"n": 0}
 

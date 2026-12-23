@@ -185,12 +185,12 @@ class PSOConfig:
     max_true_queries: Optional[int] = 100
     # Per-edge mutation probability when deduplicating an already-queried (or self-colliding) encoding
     dedup_mutation_prob: float = 1.0 / 6.0
-    # Budget-annealed query probability parameters for the (pbest, gbest) dual-truth-anchored gate
-    query_prob_delta: float = 0.15
-    query_prob_alpha: float = 0.5
-    query_prob_kappa: float = 0.35
+    # Remaining-budget-per-remaining-round query probability parameters for the (pbest, gbest) gate
+    query_prob_delta: float = 0.30
+    query_prob_alpha: float = 0.30
+    query_prob_kappa: float = 0.80
     query_prob_tau_min: float = 0.08
-    query_prob_tau_max: float = 0.35
+    query_prob_tau_max: float = 0.60
     # Avoid sampling completely disconnected (Node 0 -/-> Node 3) cells during random init
     avoid_disconnected: bool = False
     # Whether to explicitly state in the prompt that the search space is NAS-Bench-201 (False by default)

@@ -127,9 +127,9 @@ Chat Completions 使用 `assistant.tool_calls` 和带匹配 `tool_call_id` 的 `
 
 ---
 
-## 6. 双真值锚点（`pbest`, `gbest`）接受与预算退火查询机制
+## 6. 双真值锚点（`pbest`, `gbest`）接受与剩余轮次预算速率门控机制
 
-经去重与代理评估得到的候选编码**始终被接受为粒子的新当前位置 `current`**，并记录进该粒子的新 `inertia`。由于 `current` 往往缺乏真实验证集精度背书，算法不以 `current` 作为查询门控边界，而是完全由均已经过真实验证集检验的**个体历史最优代理分 $s_{\text{pbest}}$**、**全局历史最优代理分 $s_{\text{gbest}}$**、**新编码代理分 $s_{\text{new}}$** 及**剩余真实查询预算 $B_{\text{rem}} = B_{\max} - |\text{queried\_val\_archive}|$** 共同决定是否执行真实验证集查询。
+经去重与代理评估得到的候选编码**始终被接受为粒子的新当前位置 `current`**，并记录进该粒子的新 `inertia`。由于 `current` 往往缺乏真实验证集精度背书，算法不以 `current` 作为查询门控边界，而是完全由均已经过真实验证集检验的**个体历史最优代理分 $s_{\text{pbest}}$**、**全局历史最优代理分 $s_{\text{gbest}}$**、**新编码代理分 $s_{\text{new}}$** 以及**“剩余真实查询预算 / 预估剩余轮数”单轮预算速率** $q_{\text{rem}} = B_{\text{rem}} / R_{\text{rem}}$（其中 $B_{\text{rem}} = B_{\max} - |\text{queried\_val\_archive}|$）共同决定是否执行真实验证集查询，从而在主搜索循环早停前尽可能高效用完真实评估预算。
 
 ### 6.1 双真值锚点三段式查询判据
 
@@ -138,24 +138,30 @@ $$s_{\text{low}}^* = \min(s_{\text{pbest}},\; s_{\text{gbest}}), \qquad s_{\text
 
 在剩余真实查询预算 $B_{\text{rem}} > 0$（且 $s_{\text{new}}$ 非断连负无穷哨兵值）时，按 $s_{\text{new}}$ 与 $(s_{\text{pbest}}, s_{\text{gbest}})$ 的关系执行三分支决策：
 1. **个体认知突破（$s_{\text{new}} > s_{\text{pbest}}$）**：优于个体已验证最优代理分，接受该编码并**确定性执行真实验证集查询**（不受未验证或失败的高代理 `current` 干扰）；
-2. **社会纠偏精英带（$s_{\text{gbest}} \le s_{\text{new}} \le s_{\text{pbest}}$）** 或 **全局容忍近邻带（$s_{\text{floor}}^g < s_{\text{new}} \le s_{\text{low}}^*$，当 $s_{\text{new}} < s_{\text{gbest}}$ 时）**：计算预算退火概率 $p$，**以概率 $p$ 接受并执行真实验证集查询，以概率 $1 - p$ 仅接受该编码**；
+2. **社会纠偏精英带（$s_{\text{gbest}} \le s_{\text{new}} \le s_{\text{pbest}}$）** 或 **全局容忍近邻带（$s_{\text{floor}}^g < s_{\text{new}} \le s_{\text{low}}^*$，当 $s_{\text{new}} < s_{\text{gbest}}$ 时）**：计算预算速率自适应概率 $p$，**以概率 $p$ 接受并执行真实验证集查询，以概率 $1 - p$ 仅接受该编码**；
 3. **低于双真值有效下界（其余情形，即 $s_{\text{new}} \le s_{\text{pbest}}$ 且 $s_{\text{new}} \le s_{\text{floor}}^g$）**：**仅接受该编码**作为粒子新 `current`（不执行真实查询）。
 
-### 6.2 预算退火查询概率 $p$ 计算公式
+### 6.2 基于“剩余预算 / 剩余轮数”的查询概率 $p$ 计算公式
 
 当 $s_{\text{new}} \le s_{\text{pbest}}$ 落入上述概率查询区且 $B_{\text{rem}} > 0$ 时：
 
-1. **归一化剩余搜索预算比例 $r_B \in (0, 1]$**（扣除初始化消耗的 $N$ 次查询后的搜索预算基数 $\max(1, B_{\max} - N)$；无限预算配置下取 $r_B = 1$）与**退火温度 $T(r_B)$**：
-   $$r_B = \operatorname{clip}\!\left(\frac{B_{\text{rem}}}{\max(1,\; B_{\max} - N)},\; 0,\; 1\right), \qquad T(r_B) = \tau_{\min} + (\tau_{\max} - \tau_{\min}) \cdot r_B$$
+1. **预估剩余搜索轮数 $R_{\text{rem}} \ge 1$**（含当前第 $t \in \{1, \dots, T_{\max}\}$ 轮，其中 $W = \text{warmup\_iters}$，$P = \text{early\_stop\_patience}$，$c_{\text{stag}}$ 为当前连续停滞轮数；若当轮前序粒子已刷新 `gbest`，有效停滞轮数即时置 `0`）：
+   - 启用早停时：
+     $$R_{\text{es}} = \begin{cases} W + P - (t - 1), & t \le W \quad (\text{warmup 结束前}) \\[4pt] P - c_{\text{stag}}, & t > W \quad (\text{warmup 结束后}) \end{cases}, \qquad R_{\text{rem}} = \max\!\big(1,\; \min(R_{\text{es}},\; T_{\max} - t + 1)\big)$$
+   - 关闭早停时：$R_{\text{rem}} = \max(1,\; T_{\max} - t + 1)$。
 
-2. **连续分域退火概率 $p \in [0, 1]$**：
+2. **单轮剩余预算速率比 $r_B \ge 0$**（以半群体单轮门内基准容量 $0.5\, N$ 归一化；无限预算配置下取 $r_B = 1$）与**动态温度 $T(r_B)$**：
+   $$q_{\text{rem}} = \frac{B_{\text{rem}}}{R_{\text{rem}}}, \qquad r_B = \frac{q_{\text{rem}}}{0.5\, N} = \frac{2\, B_{\text{rem}}}{N \cdot R_{\text{rem}}}, \qquad T(r_B) = \tau_{\min} + (\tau_{\max} - \tau_{\min}) \cdot r_B$$
+   （当实际查询消耗慢于早停倒计时进度时，$R_{\text{rem}}$ 迅速收缩使 $q_{\text{rem}}$ 与 $r_B$ 自动抬升，升温放宽尾区概率以在早停前充分利用预算；若预算消耗过快或 `gbest` 突破重置停滞轮数，$r_B$ 自动回落以精细分配剩余预算。）
+
+3. **连续分域自适应概率 $p \in [0, 1]$**：
    - **当 $s_{\text{gbest}} \le s_{\text{new}} \le s_{\text{pbest}}$（社会纠偏精英带：全局真优解代理分低于个体虚高 `pbest`，而候选已达到或超越 `gbest` 代理水平）时**：
-     $$p = r_B^{\kappa}$$
+     $$p = \min\!\big(1,\; r_B^{\kappa}\big)$$
    - **当 $s_{\text{floor}}^g < s_{\text{new}} \le s_{\text{low}}^*$ 且 $s_{\text{new}} < s_{\text{gbest}}$（全局容忍近邻带，要求 $s_{\text{low}}^* > s_{\text{floor}}^g$）时**：
      记尾区相对位置 $u_{\text{tail}} = \dfrac{s_{\text{new}} - s_{\text{floor}}^g}{s_{\text{low}}^* - s_{\text{floor}}^g} \in (0, 1]$，距双锚点下界与 `gbest` 的相对差距分别为 $d_{\text{low}} = \dfrac{s_{\text{low}}^* - s_{\text{new}}}{|s_{\text{low}}^*| + 10^{-8}}$、$d_g = \dfrac{s_{\text{gbest}} - s_{\text{new}}}{|s_{\text{gbest}}| + 10^{-8}}$，则
-     $$p = r_B^{\kappa} \cdot u_{\text{tail}}^{\alpha} \cdot \exp\!\left(-\frac{d_{\text{low}} + d_g}{T(r_B)}\right)$$
-     （当 $s_{\text{low}}^* = s_{\text{gbest}}$ 时，在连接点 $s_{\text{new}} \to s_{\text{gbest}}^{-}$ 处满足 $u_{\text{tail}} \to 1, d_{\text{low}} \to 0, d_g \to 0$，极限恰为 $r_B^{\kappa}$，与社会纠偏精英带严格连续衔接；在容忍边界 $s_{\text{new}} \to s_{\text{floor}}^{g+}$ 处平滑衰减至 $0$。）
-   - 默认超参数为：$\delta = 0.15$，$\alpha = 0.5$，$\kappa = 0.35$，$\tau_{\min} = 0.08$，$\tau_{\max} = 0.35$。
+     $$p = \min\!\left(1,\; r_B^{\kappa} \cdot u_{\text{tail}}^{\alpha} \cdot \exp\!\left(-\frac{d_{\text{low}} + d_g}{T(r_B)}\right)\right)$$
+     （当 $s_{\text{low}}^* = s_{\text{gbest}}$ 时，在连接点 $s_{\text{new}} \to s_{\text{gbest}}^{-}$ 处满足 $u_{\text{tail}} \to 1, d_{\text{low}} \to 0, d_g \to 0$，极限恰为 $\min(1, r_B^{\kappa})$，与社会纠偏精英带严格连续衔接；在容忍边界 $s_{\text{new}} \to s_{\text{floor}}^{g+}$ 处平滑衰减至 $0$。）
+   - 默认超参数为：$\delta = 0.30$，$\alpha = 0.30$，$\kappa = 0.80$，$\tau_{\min} = 0.08$，$\tau_{\max} = 0.60$。
 
 ### 6.3 最优快照更新与跨粒子状态同步
 

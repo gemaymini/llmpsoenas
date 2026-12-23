@@ -342,8 +342,8 @@ class LLMPSONASOptimizer:
             - Better than `pbest` -> accept and deterministically query true validation performance;
             - Not better than `pbest`, but at least as good as `gbest` (`gbest <= new <= pbest`) or
               within the global `delta`-tolerance tail (`(1 - delta) * gbest < new <= min(pbest, gbest)`)
-              -> accept, and query true validation performance with budget-annealed probability `p`
-              (updating pbest & gbest when queried);
+              -> accept, and query true validation performance with remaining-budget-per-remaining-round
+              paced probability `p` (updating pbest & gbest when queried);
             - Otherwise (below both `pbest` and the global tolerance floor) -> accept only (no true query).
       4. Support early stopping with k-round warmup (first k rounds excluded from patience).
       5. After search terminates, select the architecture with highest true validation accuracy
@@ -374,6 +374,9 @@ class LLMPSONASOptimizer:
         # Per-run scores, including promoted candidates. The evaluator cache can span seeds.
         self.evaluated_proxy_archive: Dict[str, float] = {}
         self.cumulative_elapsed_sec: float = 0.0
+        self._active_iteration: Optional[int] = None
+        self._active_no_improve_counter: int = 0
+        self._iter_prev_gbest_val: Optional[float] = None
 
     @property
     def proxy_only_archive(self) -> Dict[str, float]:
@@ -487,14 +490,70 @@ class LLMPSONASOptimizer:
             scores[norm_arch] = self.proxy.evaluate(norm_arch)
         return norm_arch, scores[norm_arch]
 
+    def _compute_remaining_rounds(
+        self,
+        iteration: Optional[int] = None,
+        no_improve_counter: Optional[int] = None,
+    ) -> int:
+        """Estimate remaining search rounds (including the current round) before early stopping
+        or `max_iters` termination.
+
+        - Before warmup ends (`iteration <= warmup_iters`):
+          `es_rem = warmup_iters + early_stop_patience - (iteration - 1)`
+        - After warmup ends (`iteration > warmup_iters`):
+          `es_rem = early_stop_patience - effective_no_improve_counter`
+          (resetting effective stagnation to 0 immediately if `gbest` has already improved in the
+          active round so newly unlocked patience rounds are accounted for).
+        Always bounded above by remaining `max_iters` rounds (`max_iters - iteration + 1`) and
+        below by `1`.
+        """
+        pso = self.cfg.pso
+        if iteration is not None:
+            curr_iter = iteration
+        elif self._active_iteration is not None:
+            curr_iter = self._active_iteration
+        else:
+            curr_iter = len(self.history) + 1
+
+        max_rem = max(1, pso.max_iters - curr_iter + 1)
+        if not pso.enable_early_stopping:
+            return max_rem
+
+        if curr_iter <= pso.warmup_iters:
+            es_rem = pso.warmup_iters + pso.early_stop_patience - curr_iter + 1
+        else:
+            if no_improve_counter is not None:
+                eff_stag = no_improve_counter
+            else:
+                eff_stag = (
+                    self._active_no_improve_counter
+                    if self._active_iteration is not None
+                    else recompute_no_improve_counter(self.history, pso.warmup_iters)
+                )
+                if (
+                    self._iter_prev_gbest_val is not None
+                    and self.gbest is not None
+                    and self.gbest.true_val_acc is not None
+                    and self.gbest.true_val_acc
+                    > self._iter_prev_gbest_val + pso.early_stop_min_delta
+                ):
+                    eff_stag = 0
+            es_rem = pso.early_stop_patience - eff_stag
+
+        return max(1, min(es_rem, max_rem))
+
     def _compute_query_probability(
         self,
         new_score: float,
         pbest_score: float,
         gbest_score: float,
+        *,
+        iteration: Optional[int] = None,
+        no_improve_counter: Optional[int] = None,
     ) -> float:
-        """Compute budget-annealed query probability `p` under the `(pbest, gbest)` dual-truth gate
-        for proposals that do not strictly surpass `pbest_score`."""
+        """Compute budget-paced query probability `p` under the `(pbest, gbest)` dual-truth gate
+        using `remaining_budget / remaining_rounds` for proposals that do not strictly surpass
+        `pbest_score`."""
         max_q = self.cfg.pso.max_true_queries
         if max_q is None:
             r_b = 1.0
@@ -502,8 +561,14 @@ class LLMPSONASOptimizer:
             rem_budget = max_q - self.benchmark.num_unique_queries
             if rem_budget <= 0:
                 return 0.0
-            search_budget = max(1, max_q - len(self.particles))
-            r_b = min(1.0, max(0.0, rem_budget / float(search_budget)))
+            rem_rounds = self._compute_remaining_rounds(
+                iteration=iteration,
+                no_improve_counter=no_improve_counter,
+            )
+            budget_per_round = rem_budget / float(rem_rounds)
+            swarm_size = len(self.particles) or max(1, self.cfg.pso.num_particles)
+            ref_per_round = max(0.5, 0.5 * float(swarm_size))
+            r_b = max(0.0, budget_per_round / ref_per_round)
 
         delta = self.cfg.pso.query_prob_delta
         alpha = self.cfg.pso.query_prob_alpha
@@ -1493,6 +1558,10 @@ class LLMPSONASOptimizer:
                 processed_ids = set()
                 pending_particles = list(self.particles)
 
+            self._active_iteration = iteration
+            self._active_no_improve_counter = no_improve_counter
+            self._iter_prev_gbest_val = prev_gbest_val
+
             for p_idx, particle in enumerate(pending_particles):
                 if self._budget_reached():
                     break
@@ -1691,6 +1760,9 @@ class LLMPSONASOptimizer:
                 replacements=replacements,
             )
             self.history.append(summary)
+            self._active_iteration = None
+            self._iter_prev_gbest_val = None
+            self._active_no_improve_counter = no_improve_counter
 
             self._save_checkpoint(
                 status="in_progress",
@@ -1741,6 +1813,8 @@ class LLMPSONASOptimizer:
                     )
                 break
 
+        self._active_iteration = None
+        self._iter_prev_gbest_val = None
         if stop_reason.startswith("early_stopping"):
             self._fill_early_stop_budget()
 
